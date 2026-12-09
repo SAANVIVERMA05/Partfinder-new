@@ -122,7 +122,10 @@ public sealed partial class TemplateComposerPanel : UserControl
             }
         }
 
-        _selectedColumnKey = _columns[0].Key;
+        var firstEmpty = !_viewOnly
+            ? _columns.Where((col, idx) => !ColumnHasContent(col, idx)).FirstOrDefault()
+            : null;
+        _selectedColumnKey = (firstEmpty ?? _columns[0]).Key;
         TitleText.Text = _viewOnly ? $"{template.Name} (view)" : template.Name;
         MasterDataSearchBox.Text = string.Empty;
         _masterDataSearchQuery = string.Empty;
@@ -310,6 +313,32 @@ public sealed partial class TemplateComposerPanel : UserControl
             return;
         }
 
+        var destIndex = _columns.IndexOf(destination);
+        if (destIndex >= 0 && ColumnHasContent(destination, destIndex))
+        {
+            var nextEmpty = _columns
+                .Skip(destIndex + 1)
+                .Select((c, offset) => (Col: c, Index: destIndex + 1 + offset))
+                .FirstOrDefault(x => !ColumnHasContent(x.Col, x.Index));
+
+            if (nextEmpty.Col is not null)
+            {
+                destination = nextEmpty.Col;
+            }
+            else
+            {
+                var inserted = new ColumnSlot
+                {
+                    Key = NewKey(),
+                    Label = $"Column {_columns.Count + 1}",
+                };
+                _columns.Insert(destIndex + 1, inserted);
+                destination = inserted;
+            }
+
+            _selectedColumnKey = destination.Key;
+        }
+
         _busy = true;
         try
         {
@@ -344,6 +373,24 @@ public sealed partial class TemplateComposerPanel : UserControl
             destination.Label = sourceField.Label;
             destination.SourceTemplateId = catalog.Id;
             destination.SourceFieldKey = sourceField.Key;
+
+            var importedIndex = _columns.IndexOf(destination);
+            var nextSlot = _columns
+                .Skip(Math.Max(0, importedIndex + 1))
+                .Select((c, offset) => (Col: c, Index: importedIndex + 1 + offset))
+                .FirstOrDefault(x => !ColumnHasContent(x.Col, x.Index))
+                .Col;
+            if (nextSlot is null)
+            {
+                nextSlot = new ColumnSlot
+                {
+                    Key = NewKey(),
+                    Label = $"Column {_columns.Count + 1}",
+                };
+                _columns.Add(nextSlot);
+            }
+
+            _selectedColumnKey = nextSlot.Key;
             ApplyRender();
             StatusText.Text = $"Imported \"{sourceField.Label}\" from {catalog.Name}. Click Save when done.";
         }
@@ -1036,7 +1083,10 @@ public sealed partial class TemplateComposerPanel : UserControl
 
         if (_selectedColumnKey is null || _columns.All(c => c.Key != _selectedColumnKey))
         {
-            _selectedColumnKey = _columns[0].Key;
+            var firstEmpty = !_viewOnly
+            ? _columns.Where((col, idx) => !ColumnHasContent(col, idx)).FirstOrDefault()
+            : null;
+        _selectedColumnKey = (firstEmpty ?? _columns[0]).Key;
         }
     }
 
@@ -1198,7 +1248,10 @@ public sealed partial class TemplateComposerPanel : UserControl
 
         if (_selectedColumnKey is null || _columns.All(c => c.Key != _selectedColumnKey))
         {
-            _selectedColumnKey = _columns[0].Key;
+            var firstEmpty = !_viewOnly
+            ? _columns.Where((col, idx) => !ColumnHasContent(col, idx)).FirstOrDefault()
+            : null;
+        _selectedColumnKey = (firstEmpty ?? _columns[0]).Key;
         }
     }
 
