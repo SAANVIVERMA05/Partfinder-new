@@ -38,9 +38,6 @@ public sealed partial class SettingsPage : Page
     private readonly ActivityLogger _activity = App.Services.GetRequiredService<ActivityLogger>();
 
     private bool _suppressAppLockToggleEvent;
-
-
-
     public SettingsPage()
 
     {
@@ -818,10 +815,9 @@ public sealed partial class SettingsPage : Page
 
             vm.PropertyChanged += OnSettingsVmPropertyChanged;
 
-            // Refresh org info every time the page is opened so ORGANIZATION section
-
-            // always shows the latest data fetched at login (never shows stale/empty values).
-
+            // Refresh profile, access & org info every time the page is opened so
+            // Access & Permissions always reflects the currently logged-in user.
+            vm.RefreshAllState();
             vm.RefreshOrgInfo();
 
             SyncProfileAppLockToggle(vm.AppLockEnabled);

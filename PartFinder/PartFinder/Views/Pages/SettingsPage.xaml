@@ -393,11 +393,11 @@
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="Template permissions" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" />
-                                    <TextBlock Text="{Binding ProfileTemplatePermissionsDisplay}" FontSize="13" />
+                                    <TextBlock Text="{Binding ProfileTemplatePermissionsDisplay}" FontSize="13" TextWrapping="WrapWholeWords" />
                                 </StackPanel>
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="Master data permissions" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" />
-                                    <TextBlock Text="{Binding ProfileMasterDataPermissionsDisplay}" FontSize="13" />
+                                    <TextBlock Text="{Binding ProfileMasterDataPermissionsDisplay}" FontSize="13" TextWrapping="WrapWholeWords" />
                                 </StackPanel>
                             </StackPanel>
                         </Grid>

@@ -460,7 +460,7 @@ public partial class SettingsViewModel : ViewModelBase
 
     public string ServerAccountPrimaryActionText => AdminSessionActive ? "Manage server account" : "Sign in to server";
 
-    private void RefreshAllState()
+    public void RefreshAllState()
     {
         _security.Load();
         _session.Load();
@@ -482,8 +482,12 @@ public partial class SettingsViewModel : ViewModelBase
         AdminSessionActive = _session.HasSession;
         ShowServerAccountEditor = false;
 
-        // Show email: prefer session email, fallback to setup-state adminEmail
-        var emailToShow = _session.Email;
+        // Show email: prefer currently signed-in user, fallback to setup-state adminEmail
+        var emailToShow = _access.GetCurrentUserEmail();
+        if (string.IsNullOrWhiteSpace(emailToShow))
+        {
+            emailToShow = _session.Email;
+        }
         if (string.IsNullOrWhiteSpace(emailToShow))
         {
             // Try reading adminEmail from setup-state.json directly
@@ -498,6 +502,10 @@ public partial class SettingsViewModel : ViewModelBase
 
         if (!string.IsNullOrWhiteSpace(emailToShow) && emailToShow != "—")
         {
+            ProfileMemberSinceDisplay = "Loading…";
+            ProfilePartsAccessDisplay = "Loading…";
+            ProfileTemplatePermissionsDisplay = "Loading…";
+            ProfileMasterDataPermissionsDisplay = "Loading…";
             _ = LoadProfileFromDirectoryAsync(emailToShow);
             _ = SyncTwoFactorStateFromAccountAsync(emailToShow);
         }
@@ -627,7 +635,16 @@ public partial class SettingsViewModel : ViewModelBase
         OrgAppUserSummary? record = null;
         try
         {
-            record = await _users.FindByEmailAsync(email).ConfigureAwait(true);
+            await _access.RefreshAsync().ConfigureAwait(true);
+            var activeEmail = _access.GetCurrentUserEmail();
+            var targetEmail = !string.IsNullOrWhiteSpace(activeEmail) ? activeEmail : email;
+            if (!string.IsNullOrWhiteSpace(targetEmail)
+                && !string.Equals(SessionEmailDisplay, targetEmail, StringComparison.OrdinalIgnoreCase))
+            {
+                SessionEmailDisplay = targetEmail;
+            }
+
+            record = await _users.FindByEmailAsync(targetEmail).ConfigureAwait(true);
             if (record is not null)
             {
                 await ApplyOrgUserToProfileAsync(record).ConfigureAwait(true);
@@ -679,13 +696,15 @@ public partial class SettingsViewModel : ViewModelBase
     private void ApplyCapabilitiesOnlyProfile()
     {
         var caps = _access.Capabilities;
-        ProfileRoleDisplay = caps.CanAccessUserManagement ? "Administrator" : "Employee";
+        ProfileRoleDisplay = _access.IsOrganizationAdministrator ? "Administrator" : "Employee";
         ProfileStatusDisplay = "Active";
-        ProfilePartsAccessDisplay = caps.PartsAllTemplates
-            ? "All part templates"
-            : caps.AllowedTemplateIds.Count > 0
-                ? $"{caps.AllowedTemplateIds.Count} assigned template(s)"
-                : "—";
+        ProfilePartsAccessDisplay = _access.IsOrganizationAdministrator
+            ? "Full access (all templates)"
+            : caps.PartsAllTemplates
+                ? "All part templates"
+                : caps.AllowedTemplateIds.Count > 0
+                    ? $"{caps.AllowedTemplateIds.Count} assigned template(s)"
+                    : "No templates assigned";
         ProfileTemplatePermissionsDisplay = FormatTemplatePermissions(caps);
         ProfileMasterDataPermissionsDisplay = FormatMasterDataPermissions(caps);
     }
@@ -697,37 +716,42 @@ public partial class SettingsViewModel : ViewModelBase
             ProfileName = record.Name;
         }
 
+        var caps = _access.Capabilities;
         ProfileRoleDisplay = record.Role;
         ProfileStatusDisplay = record.Status;
-        ProfileTemplatePermissionsDisplay = FormatTemplatePermissions(record.TemplatePermissions);
-        ProfileMasterDataPermissionsDisplay = FormatMasterDataPermissions(record.MasterDataPermissions);
+        ProfileTemplatePermissionsDisplay = FormatTemplatePermissions(caps);
+        ProfileMasterDataPermissionsDisplay = FormatMasterDataPermissions(caps);
 
-        if (string.Equals(record.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+        if (_access.IsOrganizationAdministrator || string.Equals(record.Role, "Admin", StringComparison.OrdinalIgnoreCase))
         {
             ProfilePartsAccessDisplay = "Full access (all templates)";
         }
-        else if (record.PartsAllTemplates)
+        else if (caps.PartsAllTemplates)
         {
             ProfilePartsAccessDisplay = "All part templates";
         }
-        else
+        else if (caps.AllowedTemplateIds.Count > 0)
         {
             try
             {
                 var all = await _templates.GetTemplatesAsync().ConfigureAwait(true);
                 var names = all
-                    .Where(t => record.AllowedTemplateIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase))
+                    .Where(t => caps.AllowedTemplateIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase))
                     .Select(t => t.Name)
                     .OrderBy(n => n)
                     .ToList();
                 ProfilePartsAccessDisplay = names.Count > 0
                     ? string.Join(", ", names)
-                    : record.PartsScopeDisplay;
+                    : $"{caps.AllowedTemplateIds.Count} assigned template(s)";
             }
             catch
             {
-                ProfilePartsAccessDisplay = record.PartsScopeDisplay;
+                ProfilePartsAccessDisplay = $"{caps.AllowedTemplateIds.Count} assigned template(s)";
             }
+        }
+        else
+        {
+            ProfilePartsAccessDisplay = "No templates assigned";
         }
     }
 
