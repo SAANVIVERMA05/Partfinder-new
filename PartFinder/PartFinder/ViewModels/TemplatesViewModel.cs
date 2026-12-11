@@ -1,4 +1,5 @@
 using CommunityToolkit.Mvvm.Input;
+using PartFinder.Core;
 using PartFinder.Models;
 using PartFinder.Services;
 using System.Collections.ObjectModel;
@@ -12,10 +13,15 @@ public partial class TemplatesViewModel : ViewModelBase
     private readonly IShellNavCoordinator _shellNav;
     private readonly ILocalSetupContext _setupContext;
     private readonly IContextActionsService _contextActions;
+    private readonly IMasterDataRecordsService _records;
     private readonly ActivityLogger _activityLogger;
     private readonly IFavouriteStore _favouriteStore;
 
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue;
+
+    private readonly ICurrentUserAccessService _access;
+    private readonly BulkTemplateImportService _bulkImport;
+    private readonly WorksheetRelationCleanupService _relationCleanup;
 
     public TemplatesViewModel(
         ITemplateSchemaService templateSchema,
@@ -23,7 +29,11 @@ public partial class TemplatesViewModel : ViewModelBase
         ILocalSetupContext setupContext,
         IContextActionsService contextActions,
         ActivityLogger activityLogger,
-        IFavouriteStore favouriteStore)
+        IFavouriteStore favouriteStore,
+        ICurrentUserAccessService access,
+        BulkTemplateImportService bulkImport,
+        IMasterDataRecordsService records,
+        WorksheetRelationCleanupService relationCleanup)
     {
         _templateSchema = templateSchema;
         _shellNav = shellNav;
@@ -31,6 +41,10 @@ public partial class TemplatesViewModel : ViewModelBase
         _contextActions = contextActions;
         _activityLogger = activityLogger;
         _favouriteStore = favouriteStore;
+        _access = access;
+        _bulkImport = bulkImport;
+        _records = records;
+        _relationCleanup = relationCleanup;
         _dispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         
         ColumnLabels.Add(new ColumnLabelDraft());
@@ -79,6 +93,86 @@ public partial class TemplatesViewModel : ViewModelBase
         NotifyTemplateUiState();
     }
 
+    /// <summary>Raised after a template is deleted so the page can show View All Templates.</summary>
+    public event EventHandler? AllTemplatesViewRequested;
+
+    public bool IsAllTemplatesGalleryEmpty => Templates.Count == 0;
+
+    public async Task<BulkTemplateImportResult> ImportBulkTemplatesFromFileAsync(
+        string filePath,
+        IProgress<BulkImportProgress>? progress = null)
+    {
+        var caps = _access.Capabilities;
+        if (!caps.CanAddTemplate && !caps.CanAddMasterData)
+        {
+            return new BulkTemplateImportResult
+            {
+                Errors = ["You do not have permission to add templates or import data."],
+            };
+        }
+
+        var result = await _bulkImport
+            .ImportFromFileAsync(filePath, caps.CanAddTemplate, caps.CanAddMasterData, progress)
+            .ConfigureAwait(true);
+
+        if (result.HasWork)
+        {
+            _activityLogger.LogTemplateChange(
+                "Bulk Template Import",
+                $"Created {result.CreatedCount} template(s), imported {result.ImportedRowCount} row(s).");
+            await LoadAsync().ConfigureAwait(true);
+            await _shellNav.NotifyTemplatesChangedAsync().ConfigureAwait(true);
+            OnPropertyChanged(nameof(IsAllTemplatesGalleryEmpty));
+            AllTemplatesViewRequested?.Invoke(this, EventArgs.Empty);
+        }
+
+        return result;
+    }
+
+    [RelayCommand]
+    private async Task DeleteTemplateAsync(string templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId) || !_access.Capabilities.CanDeleteTemplate)
+        {
+            FormError = "You do not have permission to delete templates.";
+            return;
+        }
+
+        FormError = string.Empty;
+        try
+        {
+            await _relationCleanup.DeleteAllRelationsInvolvingTemplateAsync(templateId).ConfigureAwait(true);
+            await _templateSchema.DeleteTemplateAsync(templateId).ConfigureAwait(true);
+            _activityLogger.LogTemplateChange("Template Deleted", $"Template {templateId} deleted");
+            ExitTemplateEditor();
+            await LoadAsync().ConfigureAwait(true);
+            await _shellNav.NotifyTemplatesChangedAsync().ConfigureAwait(true);
+            OnPropertyChanged(nameof(IsAllTemplatesGalleryEmpty));
+            AllTemplatesViewRequested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            FormError = ex.Message;
+        }
+    }
+
+    /// <summary>Leave canvas editor after delete or cancel; does not start Master Data flow.</summary>
+    public void ExitTemplateEditor()
+    {
+        FormError = string.Empty;
+        IsEditingExisting = false;
+        EditingTemplateId = null;
+        IsCreatingTemplate = false;
+        IsTemplateNameReadOnly = false;
+        NewTemplateName = string.Empty;
+        SelectedBaseTemplateId = null;
+        ColumnLabels.Clear();
+        ColumnLabels.Add(new ColumnLabelDraft());
+        CellConnections.Clear();
+        SelectedTemplate = Templates.FirstOrDefault();
+        NotifyTemplateUiState();
+    }
+
     [RelayCommand]
     private async Task ToggleFavouriteAsync(string templateId)
     {
@@ -90,19 +184,16 @@ public partial class TemplatesViewModel : ViewModelBase
     // Public method for UI to call
     public async Task ToggleFavouritePublicAsync(string templateId)
     {
-        System.Diagnostics.Debug.WriteLine($"ToggleFavouritePublicAsync called for: {templateId}");
-        
-        // Directly call the store — bypass the private method to ensure it runs
         await _favouriteStore.ToggleAsync(templateId).ConfigureAwait(true);
         FavouritesStoreVersion++;
         OnPropertyChanged(nameof(FavouritesStoreVersion));
-        
-        System.Diagnostics.Debug.WriteLine($"After toggle - IsFavorite: {IsFavouriteFor(templateId)}, Version: {FavouritesStoreVersion}");
     }
 
     public ObservableCollection<PartTemplateDefinition> Templates { get; } = [];
 
     public ObservableCollection<ColumnLabelDraft> ColumnLabels { get; } = [];
+
+    public ObservableCollection<CellConnection> CellConnections { get; } = [];
 
     public ObservableCollection<ContextActionListRow> ContextActionRows { get; } = [];
 
@@ -158,6 +249,9 @@ public partial class TemplatesViewModel : ViewModelBase
             if (SetProperty(ref _isEditingExisting, value))
             {
                 OnPropertyChanged(nameof(LinkTargetCandidates));
+                OnPropertyChanged(nameof(CanSaveTemplate));
+                OnPropertyChanged(nameof(EditorHeaderTitle));
+                SaveTemplateCommand.NotifyCanExecuteChanged();
             }
         }
     }
@@ -180,6 +274,20 @@ public partial class TemplatesViewModel : ViewModelBase
             t => !IsEditingExisting
                  || !string.Equals(t.Id, EditingTemplateId, StringComparison.Ordinal));
 
+    public IEnumerable<PartTemplateDefinition> InheritableTemplates => LinkTargetCandidates;
+
+    private string? _selectedBaseTemplateId;
+    public string? SelectedBaseTemplateId
+    {
+        get => _selectedBaseTemplateId;
+        set => SetProperty(ref _selectedBaseTemplateId, value);
+    }
+
+    public PartTemplateDefinition? SelectedBaseTemplate =>
+        string.IsNullOrWhiteSpace(SelectedBaseTemplateId)
+            ? null
+            : Templates.FirstOrDefault(t => string.Equals(t.Id, SelectedBaseTemplateId, StringComparison.Ordinal));
+
     public IReadOnlyList<TemplateFieldTypeOption> FieldTypeOptions { get; } =
     [
         new(TemplateFieldType.Text, "Text"),
@@ -191,7 +299,20 @@ public partial class TemplatesViewModel : ViewModelBase
         new(TemplateFieldType.RecordLink, "Link to another template"),
     ];
 
-    public bool CanEditSelectedTemplate => !IsCreatingTemplate && SelectedTemplate is not null;
+    public bool CanEditSelectedTemplate => !IsCreatingTemplate && SelectedTemplate is not null && _access.Capabilities.CanEditTemplate;
+
+    public bool CanDeleteTemplate => _access.Capabilities.CanDeleteTemplate;
+
+    public bool CanDeleteSelectedTemplate => !IsCreatingTemplate && SelectedTemplate is not null && CanDeleteTemplate;
+
+    public bool CanAddTemplate => _access.Capabilities.CanAddTemplate;
+
+    /// <summary>Whether Save Template is allowed in the canvas editor.</summary>
+    public bool CanSaveTemplate =>
+        IsCreatingTemplate
+        && (IsEditingExisting
+            ? _access.Capabilities.CanEditTemplate
+            : _access.Capabilities.CanAddTemplate);
 
     public string EditorHeaderTitle => IsEditingExisting ? "Edit template" : "New template";
 
@@ -232,6 +353,7 @@ public partial class TemplatesViewModel : ViewModelBase
     }
 
     private bool _hasTenantDb;
+    private int _orgTemplateCount;
 
     public bool ShowDbMissingBanner => !_hasTenantDb;
 
@@ -250,15 +372,20 @@ public partial class TemplatesViewModel : ViewModelBase
     private void NotifyTemplateUiState()
     {
         OnPropertyChanged(nameof(ShowDbMissingBanner));
+        OnPropertyChanged(nameof(IsAllTemplatesGalleryEmpty));
         OnPropertyChanged(nameof(ShowTemplateList));
         OnPropertyChanged(nameof(ShowTemplateEditor));
         OnPropertyChanged(nameof(ShowTemplatePreviewPanel));
         OnPropertyChanged(nameof(ShowSelectTemplatePromptPanel));
         OnPropertyChanged(nameof(ShowContextActionsEditor));
         OnPropertyChanged(nameof(CanEditSelectedTemplate));
+        OnPropertyChanged(nameof(CanDeleteSelectedTemplate));
+        OnPropertyChanged(nameof(CanAddTemplate));
+        OnPropertyChanged(nameof(CanSaveTemplate));
         OnPropertyChanged(nameof(LinkTargetCandidates));
         OnPropertyChanged(nameof(EditorHeaderTitle));
         OnPropertyChanged(nameof(ShowFavouritesSubPage));
+        SaveTemplateCommand.NotifyCanExecuteChanged();
     }
 
     public async Task ReloadContextActionsAsync(CancellationToken cancellationToken = default)
@@ -401,7 +528,15 @@ public partial class TemplatesViewModel : ViewModelBase
 
     public async Task LoadAsync(CancellationToken cancellationToken = default)
     {
+        System.Diagnostics.Debug.WriteLine("[TemplatesViewModel] Loading templates...");
         FormError = string.Empty;
+        if (!_access.Capabilities.CanViewTemplate)
+        {
+            FormError = "You do not have permission to view templates.";
+            Templates.Clear();
+            OnPropertyChanged(nameof(IsAllTemplatesGalleryEmpty));
+            return;
+        }
         _setupContext.Refresh();
         _hasTenantDb = _setupContext.TryGetTenantMongoUri(out _);
 
@@ -416,26 +551,25 @@ public partial class TemplatesViewModel : ViewModelBase
             templates = Array.Empty<PartTemplateDefinition>();
         }
 
+        // Organization templates (Templates page) — exclude master data catalogs from the gallery.
+        var orgTemplates = TemplateCatalogFilters.OrganizationTemplates(templates);
+        var filtered = _access.FilterTemplatesForParts(orgTemplates);
+
         Templates.Clear();
-        foreach (var template in templates)
+        foreach (var template in filtered)
         {
             Templates.Add(template);
         }
 
-        var hasMaster = templates.Any(
-            t => string.Equals(t.Name, MongoTemplateSchemaService.MasterDataTemplateName, StringComparison.OrdinalIgnoreCase));
-        CanAddAnotherTemplate = hasMaster;
+        _orgTemplateCount = templates.Count;
+        CanAddAnotherTemplate = _access.Capabilities.CanAddTemplate;
 
         SelectedTemplate = Templates.FirstOrDefault();
 
-        if (!hasMaster && _hasTenantDb)
-        {
-            BeginMasterDataFlow();
-        }
-        else
-        {
-            IsCreatingTemplate = false;
-        }
+        // Never auto-open the canvas on load; user chooses Create from gallery or favourites.
+        IsCreatingTemplate = false;
+        IsEditingExisting = false;
+        EditingTemplateId = null;
 
         NotifyTemplateUiState();
     }
@@ -449,6 +583,7 @@ public partial class TemplatesViewModel : ViewModelBase
         IsTemplateNameReadOnly = true;
         ColumnLabels.Clear();
         ColumnLabels.Add(new ColumnLabelDraft());
+        CellConnections.Clear();
         SelectedTemplate = null;
         NotifyTemplateUiState();
     }
@@ -489,8 +624,8 @@ public partial class TemplatesViewModel : ViewModelBase
         ColumnLabels.Remove(draft);
     }
 
-    [RelayCommand]
-    private void StartNewCustomTemplate()
+    /// <summary>Opens the canvas editor for a new template (any name).</summary>
+    public void StartCreateFromGallery()
     {
         if (!CanAddAnotherTemplate)
         {
@@ -505,9 +640,76 @@ public partial class TemplatesViewModel : ViewModelBase
         NewTemplateName = string.Empty;
         ColumnLabels.Clear();
         ColumnLabels.Add(new ColumnLabelDraft());
+        CellConnections.Clear();
         SelectedTemplate = null;
         NotifyTemplateUiState();
     }
+
+    public string? LastCreatedTemplateId { get; private set; }
+
+    /// <summary>Creates a named template with one column; rows are added in the composer. Returns an error message, or null on success.</summary>
+    public async Task<string?> CreateDefaultTableTemplateAsync(string name, CancellationToken cancellationToken = default)
+    {
+        LastCreatedTemplateId = null;
+        name = name.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return "Enter a template name.";
+        }
+
+        if (!CanAddTemplate)
+        {
+            return "You do not have permission to create a template.";
+        }
+
+        if (Templates.Any(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            return "A template with this name already exists.";
+        }
+
+        const int defaultColumns = 1;
+        var templateId = Guid.NewGuid().ToString("N");
+        var fields = new List<TemplateFieldDefinition>(defaultColumns);
+        for (var i = 1; i <= defaultColumns; i++)
+        {
+            fields.Add(new TemplateFieldDefinition
+            {
+                Key = $"column_{i}",
+                Label = $"Column {i}",
+                Type = TemplateFieldType.Text,
+                IsRequired = false,
+                DisplayOrder = i - 1,
+            });
+        }
+
+        var def = new PartTemplateDefinition
+        {
+            Id = templateId,
+            Name = name,
+            Version = 1,
+            IsPublished = true,
+            IsMasterDataCatalog = false,
+            Fields = fields,
+        };
+
+        try
+        {
+            await _templateSchema.SaveTemplateAsync(def, cancellationToken).ConfigureAwait(true);
+            LastCreatedTemplateId = templateId;
+            await LoadAsync(cancellationToken).ConfigureAwait(true);
+            _activityLogger.LogTemplateChange(
+                "Template Created",
+                $"Template \"{name}\" created with {defaultColumns} column (add rows in the editor)");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void StartNewCustomTemplate() => StartCreateFromGallery();
 
     [RelayCommand]
     private void BeginEditSelectedTemplate()
@@ -521,11 +723,9 @@ public partial class TemplatesViewModel : ViewModelBase
         IsEditingExisting = true;
         EditingTemplateId = SelectedTemplate.Id;
         IsCreatingTemplate = true;
-        IsTemplateNameReadOnly = string.Equals(
-            SelectedTemplate.Name,
-            MongoTemplateSchemaService.MasterDataTemplateName,
-            StringComparison.OrdinalIgnoreCase);
+        IsTemplateNameReadOnly = MongoTemplateSchemaService.IsExplorerTemplateName(SelectedTemplate.Name);
         NewTemplateName = SelectedTemplate.Name;
+        SelectedBaseTemplateId = SelectedTemplate.BaseTemplateId;
 
         var templateNameForLog = SelectedTemplate.Name;
 
@@ -540,6 +740,7 @@ public partial class TemplatesViewModel : ViewModelBase
                     LinkedTemplateId = f.LinkedTemplateId,
                     StableKey = f.Key,
                     DropdownOptionsText = f.Options is { Count: > 0 } ? string.Join(", ", f.Options) : string.Empty,
+                    IsRequired = f.IsRequired,
                 });
         }
 
@@ -557,21 +758,71 @@ public partial class TemplatesViewModel : ViewModelBase
     [RelayCommand]
     private void CancelCreate()
     {
-        FormError = string.Empty;
-        IsEditingExisting = false;
-        EditingTemplateId = null;
-        IsCreatingTemplate = false;
-        SelectedTemplate = Templates.FirstOrDefault();
-
-        var hasMaster = Templates.Any(
-            t => string.Equals(t.Name, MongoTemplateSchemaService.MasterDataTemplateName, StringComparison.OrdinalIgnoreCase));
-        if (!hasMaster && _hasTenantDb)
-        {
-            BeginMasterDataFlow();
-        }
+        ExitTemplateEditor();
+        AllTemplatesViewRequested?.Invoke(this, EventArgs.Empty);
     }
 
     [RelayCommand]
+    private void AddStandardCatalogColumns()
+    {
+        var existing = ColumnLabels.Select(c => c.Label).ToList();
+        var added = 0;
+        foreach (var entry in ColumnCatalog.GetMissingByLabel(existing))
+        {
+            ColumnLabels.Add(
+                new ColumnLabelDraft
+                {
+                    Label = entry.Label,
+                    StableKey = entry.Key,
+                    FieldType = TemplateFieldType.Text,
+                });
+            added++;
+        }
+
+        FormError = added == 0 ? "All standard columns are already on this template." : string.Empty;
+        NotifyTemplateUiState();
+    }
+
+    [RelayCommand]
+    private void ApplyBaseTemplateColumns()
+    {
+        var baseTemplate = SelectedBaseTemplate;
+        if (baseTemplate is null)
+        {
+            FormError = "Choose a base template to extend.";
+            return;
+        }
+
+        var existing = new HashSet<string>(
+            ColumnLabels.Select(c => c.Label.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+        var added = 0;
+        foreach (var field in baseTemplate.Fields.OrderBy(f => f.DisplayOrder))
+        {
+            if (!existing.Add(field.Label))
+            {
+                continue;
+            }
+
+            ColumnLabels.Add(
+                new ColumnLabelDraft
+                {
+                    Label = field.Label,
+                    StableKey = field.Key,
+                    FieldType = field.Type,
+                    LinkedTemplateId = field.LinkedTemplateId,
+                    IsRequired = field.IsRequired,
+                });
+            added++;
+        }
+
+        FormError = added == 0
+            ? $"\"{baseTemplate.Name}\" columns are already present."
+            : string.Empty;
+        NotifyTemplateUiState();
+    }
+
+    [RelayCommand(CanExecute = nameof(CanSaveTemplate))]
     private async Task SaveTemplateAsync()
     {
         FormError = string.Empty;
@@ -582,22 +833,12 @@ public partial class TemplatesViewModel : ViewModelBase
             return;
         }
 
-        var hasMasterAlready = Templates.Any(
-            t => string.Equals(t.Name, MongoTemplateSchemaService.MasterDataTemplateName, StringComparison.OrdinalIgnoreCase));
-
         if (!IsEditingExisting)
         {
-            if (!hasMasterAlready
-                && !string.Equals(name, MongoTemplateSchemaService.MasterDataTemplateName, StringComparison.OrdinalIgnoreCase))
+            if (MongoTemplateSchemaService.IsExplorerTemplateName(name)
+                && Templates.Any(t => MongoTemplateSchemaService.IsExplorerTemplateName(t.Name)))
             {
-                FormError = "Your first template must be named Master Data.";
-                return;
-            }
-
-            if (hasMasterAlready
-                && string.Equals(name, MongoTemplateSchemaService.MasterDataTemplateName, StringComparison.OrdinalIgnoreCase))
-            {
-                FormError = "A template named Master Data already exists.";
+                FormError = "A template named Explorer or Master Data already exists.";
                 return;
             }
 
@@ -625,6 +866,25 @@ public partial class TemplatesViewModel : ViewModelBase
             return;
         }
 
+        // Check for duplicate column names
+        var columnNames = ColumnLabels
+            .Where(c => !string.IsNullOrWhiteSpace(c.Label))
+            .Select((c, idx) => (Name: c.Label.Trim(), Index: idx + 1))
+            .ToList();
+
+        var duplicates = columnNames
+            .GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .ToList();
+
+        if (duplicates.Count > 0)
+        {
+            var dup = duplicates.First();
+            var indices = string.Join(" and ", dup.Select(x => $"#{x.Index}"));
+            FormError = $"Column name \"{dup.Key}\" is used in columns {indices}. Each column must have a unique name.";
+            return;
+        }
+
         string templateId;
         var version = 1;
         if (IsEditingExisting)
@@ -636,7 +896,11 @@ public partial class TemplatesViewModel : ViewModelBase
                 version = existing.Version + 1;
             }
         }
-        else if (!hasMasterAlready)
+        else if (MongoTemplateSchemaService.IsExplorerTemplateName(name)
+                 && !Templates.Any(t => string.Equals(
+                     t.Id,
+                     MongoTemplateSchemaService.MasterDataTemplateId,
+                     StringComparison.Ordinal)))
         {
             templateId = MongoTemplateSchemaService.MasterDataTemplateId;
         }
@@ -681,7 +945,7 @@ public partial class TemplatesViewModel : ViewModelBase
                     Key = key,
                     Label = label,
                     Type = draft.FieldType,
-                    IsRequired = false,
+                    IsRequired = draft.IsRequired,
                     DisplayOrder = ord++,
                     ValidationPattern = null,
                     Options = draft.FieldType == TemplateFieldType.Dropdown
@@ -698,6 +962,7 @@ public partial class TemplatesViewModel : ViewModelBase
             Name = name,
             Version = version,
             IsPublished = true,
+            BaseTemplateId = string.IsNullOrWhiteSpace(SelectedBaseTemplateId) ? null : SelectedBaseTemplateId,
             Fields = fields,
         };
 
@@ -711,15 +976,32 @@ public partial class TemplatesViewModel : ViewModelBase
             return;
         }
 
+        SelectedBaseTemplateId = null;
         _activityLogger.LogTemplateChange(
             IsEditingExisting ? "Template Edited" : "Template Created",
             $"Template \"{name}\" {(IsEditingExisting ? "updated" : "created")}");
 
-        var firstMasterSave = !IsEditingExisting && !hasMasterAlready;
+        var firstMasterSave = !IsEditingExisting && _orgTemplateCount == 0;
+        var savedName = name;
         IsEditingExisting = false;
         EditingTemplateId = null;
         await LoadAsync().ConfigureAwait(true);
         await _shellNav.NotifyTemplatesChangedAsync(openMasterDataPage: firstMasterSave).ConfigureAwait(true);
+
+        SelectedTemplate = Templates.FirstOrDefault(
+            t => string.Equals(t.Name, savedName, StringComparison.OrdinalIgnoreCase))
+            ?? Templates.FirstOrDefault();
+
+        FormError = string.Empty;
+        IsTemplateNameReadOnly = false;
+        NewTemplateName = string.Empty;
+        ColumnLabels.Clear();
+        ColumnLabels.Add(new ColumnLabelDraft());
+        CellConnections.Clear();
+        IsCreatingTemplate = false;
+
+        OnPropertyChanged(nameof(IsAllTemplatesGalleryEmpty));
+        AllTemplatesViewRequested?.Invoke(this, EventArgs.Empty);
     }
 
     private static string MakeFieldKey(string label, int index)

@@ -11,11 +11,13 @@ public partial class QrCodeManagerViewModel : ViewModelBase
 {
     private readonly ITemplateSchemaService _templateSchema;
     private readonly IPartsDataService _partsData;
+    private readonly ICurrentUserAccessService _access;
 
-    public QrCodeManagerViewModel(ITemplateSchemaService templateSchema, IPartsDataService partsData)
+    public QrCodeManagerViewModel(ITemplateSchemaService templateSchema, IPartsDataService partsData, ICurrentUserAccessService access)
     {
         _templateSchema = templateSchema;
         _partsData = partsData;
+        _access = access;
         Templates = [];
         Parts = [];
         GeneratedCodes = [];
@@ -43,14 +45,22 @@ public partial class QrCodeManagerViewModel : ViewModelBase
     public async Task InitializeAsync()
     {
         IsLoading = true;
+        StatusMessage = "Loading templates...";
         try
         {
             var templates = await _templateSchema.GetTemplatesAsync().ConfigureAwait(true);
+            var filtered = _access.FilterTemplatesForParts(templates);
             Templates.Clear();
-            foreach (var t in templates)
+            foreach (var t in filtered)
             {
                 Templates.Add(t);
             }
+            StatusMessage = Templates.Count == 0 ? "No templates available." : string.Empty;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[QrCodeManagerViewModel] InitializeAsync failed: {ex.Message}");
+            StatusMessage = "Could not load templates. Check connection settings.";
         }
         finally
         {
@@ -72,6 +82,11 @@ public partial class QrCodeManagerViewModel : ViewModelBase
             }
 
             StatusMessage = $"{Parts.Count} part(s) loaded.";
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[QrCodeManagerViewModel] LoadPartsForTemplateAsync failed: {ex.Message}");
+            StatusMessage = "Failed to load parts.";
         }
         finally
         {

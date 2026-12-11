@@ -8,13 +8,15 @@ using PartFinder.Services;
 using PartFinder.ViewModels;
 using System.ComponentModel;
 using WinRT.Interop;
+using Windows.Storage;
 using Windows.Storage.Pickers;
 using System.Linq;
 using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml.Navigation;
 
 namespace PartFinder.Views.Pages;
 
-public sealed partial class TemplatesPage : Page
+public sealed partial class TemplatesPage : Page, INavigationParameterSink
 {
     private readonly BackendApiClient _apiClient = App.Services.GetRequiredService<BackendApiClient>();
     private readonly ActivityLogger _activity = App.Services.GetRequiredService<ActivityLogger>();
@@ -25,13 +27,26 @@ public sealed partial class TemplatesPage : Page
     private Windows.Foundation.Point _canvasPanLastPoint;
     private double _canvasBaseTranslateX;
     private double _canvasBaseTranslateY;
+    private bool _bulkUploadRunning;
+    private bool _acceptBulkProgress;
+    private int _bulkUploaded;
+    private int _bulkUploadTotal;
+    private bool _initialLoadComplete;
+    private string? _pendingWorkspaceTemplateId;
+    private bool _pendingWorkspaceViewOnly;
 
     public TemplatesPage()
     {
+        System.Diagnostics.Debug.WriteLine("[TemplatesPage] Constructor started.");
         InitializeComponent();
         DataContext = App.Services.GetRequiredService<TemplatesViewModel>();
         Loaded += OnLoaded;
         DataContextChanged += OnDataContextChanged;
+        AllTemplatesCarouselControl.TemplateDoubleTapped += OnTemplateDoubleTapped;
+        AllTemplatesCarouselControl.TemplateEditRequested += OnTemplateEditRequested;
+        FavouritesSubPageControl.TemplateEditRequested += OnTemplateEditRequested;
+        TemplateComposerControl.Closed += OnTemplateComposerClosed;
+        TemplateComposerControl.Saved += OnTemplateComposerSaved;
 
         // Ensure drag-pan still works when child controls mark events handled.
         TemplateCanvasScrollViewer.AddHandler(
@@ -52,20 +67,98 @@ public sealed partial class TemplatesPage : Page
             true);
     }
 
+    protected override void OnNavigatedTo(NavigationEventArgs e)
+    {
+        base.OnNavigatedTo(e);
+        if (!TryParseWorkspaceNavigation(e.Parameter, out var templateId, out var viewOnly))
+        {
+            return;
+        }
+
+        if (_initialLoadComplete)
+        {
+            _ = OpenTemplateWorkspaceAsync(templateId, viewOnly);
+        }
+        else
+        {
+            _pendingWorkspaceTemplateId = templateId;
+            _pendingWorkspaceViewOnly = viewOnly;
+        }
+    }
+
+    private static bool TryParseWorkspaceNavigation(object? parameter, out string templateId, out bool viewOnly)
+    {
+        templateId = string.Empty;
+        viewOnly = false;
+        switch (parameter)
+        {
+            case TemplateWorkspaceNavigationArgs args when !string.IsNullOrWhiteSpace(args.TemplateId):
+                templateId = args.TemplateId;
+                viewOnly = args.ViewOnly;
+                return true;
+            case string id when !string.IsNullOrWhiteSpace(id):
+                templateId = id;
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        System.Diagnostics.Debug.WriteLine("[TemplatesPage] OnLoaded triggered.");
         var vm = (TemplatesViewModel)DataContext;
+        var appState = App.Services.GetRequiredService<IAppStateStore>();
+
+        var pendingOpenId = _pendingWorkspaceTemplateId ?? appState.TemplatesPendingOpenTemplateId;
+        var pendingViewOnly = _pendingWorkspaceViewOnly || appState.TemplatesPendingOpenViewOnly;
+        _pendingWorkspaceTemplateId = null;
+        _pendingWorkspaceViewOnly = false;
+        appState.TemplatesPendingOpenTemplateId = null;
+        appState.TemplatesPendingOpenViewOnly = false;
+
+        if (!string.IsNullOrWhiteSpace(pendingOpenId))
+        {
+            await OpenTemplateWorkspaceAsync(pendingOpenId, pendingViewOnly).ConfigureAwait(true);
+        }
 
         // IMPORTANT: Load favourite store FIRST before loading templates
         await vm.LoadFavouriteStoreAsync().ConfigureAwait(true);
 
-        // Then load templates
+        // Then load templates (carousel); composer can open before this finishes
         await vm.LoadAsync().ConfigureAwait(true);
-        await FavouritesSubPageControl.ShowAsync(vm).ConfigureAwait(true);
+        vm.Templates.CollectionChanged += (_, _) =>
+        {
+            if (AllTemplatesPanel.Visibility == Visibility.Visible)
+            {
+                RefreshTemplatesListSource();
+            }
+        };
+        RefreshTemplatesListSource();
+
+        var pending = appState.TemplatesPendingAction;
+        if (string.Equals(pending, "Create", StringComparison.Ordinal))
+        {
+            appState.TemplatesPendingAction = null;
+            OnCreateNewTemplateClick(this, new RoutedEventArgs());
+        }
+
+        _initialLoadComplete = true;
 
         // Hook template save to log activity
         vm.PropertyChanged += (_, args) =>
         {
+            if (args.PropertyName == nameof(TemplatesViewModel.IsCreatingTemplate) && vm.IsCreatingTemplate)
+            {
+                HideTemplateBrowsingPanels();
+            }
+
+            if (args.PropertyName == nameof(TemplatesViewModel.IsCreatingTemplate) && !vm.IsCreatingTemplate)
+            {
+                AllTemplatesPanel.Visibility = Visibility.Visible;
+                RefreshTemplatesListSource();
+            }
+
             if (args.PropertyName == nameof(TemplatesViewModel.IsCreatingTemplate) &&
                 !vm.IsCreatingTemplate &&
                 vm.SelectedTemplate is not null)
@@ -84,42 +177,335 @@ public sealed partial class TemplatesPage : Page
             }
         };
 
-        // Force initial update of favorite stars after everything is loaded
+        // Update favourite stars once layout is ready
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             UpdateFavoriteStars();
         });
-
-        // Also add a delayed update to ensure everything is properly loaded
-        _ = Task.Delay(500).ContinueWith(_ =>
-        {
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                System.Diagnostics.Debug.WriteLine("Delayed favorite stars update");
-                UpdateFavoriteStars();
-            });
-        });
     }
 
-    private void OnCreateNewTemplateClick(object sender, RoutedEventArgs e)
+    private async void OnCreateNewTemplateClick(object sender, RoutedEventArgs e)
     {
+        if (DataContext is not TemplatesViewModel vm || XamlRoot is null)
+        {
+            return;
+        }
+
+        CloseTemplateComposer();
+        var nameBox = new TextBox { PlaceholderText = "Template name" };
+        var dialog = new ContentDialog
+        {
+            Title = "Create template",
+            Content = nameBox,
+            PrimaryButtonText = "Create",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = XamlRoot,
+        };
+
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        {
+            return;
+        }
+
+        var error = await vm.CreateDefaultTableTemplateAsync(nameBox.Text);
+        if (error is null)
+        {
+            if (!string.IsNullOrWhiteSpace(vm.LastCreatedTemplateId))
+            {
+                await ShowTemplateComposerAsync(vm.LastCreatedTemplateId, isCreating: true);
+            }
+
+            return;
+        }
+
+        var errorDialog = new ContentDialog
+        {
+            Title = "Could not create template",
+            Content = error,
+            CloseButtonText = "OK",
+            XamlRoot = XamlRoot,
+        };
+        await errorDialog.ShowAsync();
+    }
+
+    public void ReceiveNavigationParameter(object? parameter)
+    {
+        if (!TryParseWorkspaceNavigation(parameter, out var templateId, out var viewOnly))
+        {
+            return;
+        }
+
+        var appState = App.Services.GetRequiredService<IAppStateStore>();
+        appState.TemplatesPendingOpenTemplateId = null;
+        appState.TemplatesPendingOpenViewOnly = false;
+        if (_initialLoadComplete)
+        {
+            _ = OpenTemplateWorkspaceAsync(templateId, viewOnly);
+        }
+        else
+        {
+            _pendingWorkspaceTemplateId = templateId;
+            _pendingWorkspaceViewOnly = viewOnly;
+        }
+    }
+
+    private async Task OpenTemplateWorkspaceAsync(string templateId, bool viewOnly = false) =>
+        await ShowTemplateComposerAsync(templateId, isCreating: false, viewOnly: viewOnly);
+
+    private void OnTemplateDoubleTapped(object? sender, string templateId)
+    {
+        if (string.IsNullOrWhiteSpace(templateId))
+        {
+            return;
+        }
+
+        App.Services.GetRequiredService<INavigationService>().Navigate(AppPage.TemplateData, templateId);
+    }
+
+    private async void OnTemplateEditRequested(object? sender, string templateId) =>
+        await OpenTemplateWorkspaceAsync(templateId, viewOnly: false);
+
+    private async Task ShowTemplateComposerAsync(string templateId, bool isCreating, bool viewOnly = false)
+    {
+        TemplatesBrowseHeader.Visibility = Visibility.Collapsed;
+        AllTemplatesPanel.Visibility = Visibility.Collapsed;
+        FavouritesSubPageControl.Visibility = Visibility.Collapsed;
+        AllTemplatesCarouselControl.Visibility = Visibility.Collapsed;
+        EmptyTemplatesHint.Visibility = Visibility.Collapsed;
+        TemplateComposerControl.Visibility = Visibility.Visible;
+        await TemplateComposerControl.OpenAsync(templateId, isCreating, viewOnly);
+    }
+
+    private void OnTemplateComposerClosed(object? sender, EventArgs e)
+    {
+        CloseTemplateComposer();
+        if (DataContext is TemplatesViewModel vm)
+        {
+            _ = ReloadTemplatesAfterComposerAsync(vm);
+        }
+    }
+
+    private async void OnTemplateComposerSaved(object? sender, EventArgs e)
+    {
+        if (DataContext is TemplatesViewModel vm)
+        {
+            await vm.LoadAsync().ConfigureAwait(true);
+        }
+    }
+
+    private void CloseTemplateComposer()
+    {
+        TemplateComposerControl.Visibility = Visibility.Collapsed;
+        TemplatesBrowseHeader.Visibility = Visibility.Visible;
+        RefreshTemplatesListSource();
+    }
+
+    private async Task ReloadTemplatesAfterComposerAsync(TemplatesViewModel vm)
+    {
+        await vm.LoadAsync();
+        RefreshTemplatesListSource();
+    }
+
+    private async void OnBulkUploadClick(object sender, RoutedEventArgs e)
+    {
+        if (_bulkUploadRunning || DataContext is not TemplatesViewModel vm || XamlRoot is null || App.MainAppWindow is null)
+        {
+            return;
+        }
+
+        _bulkUploadRunning = true;
+        BulkUploadButton.IsEnabled = false;
+        _acceptBulkProgress = false;
+        _bulkUploaded = 0;
+        _bulkUploadTotal = 0;
+
+        var picker = new FileOpenPicker();
+        picker.FileTypeFilter.Add(".xlsx");
+        picker.FileTypeFilter.Add(".xlsm");
+        picker.FileTypeFilter.Add(".csv");
+        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(App.MainAppWindow));
+
+        string? tempPath = null;
+        try
+        {
+            var file = await picker.PickSingleFileAsync();
+            if (file is null)
+            {
+                return;
+            }
+
+            SetImportStatus("Reading file…", file.Name, isActive: true);
+            var path = await ResolvePickerFilePathAsync(file).ConfigureAwait(true);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                SetImportStatus("Import failed.", "Could not access the selected file.", isActive: false);
+                await ShowBulkImportDialogAsync("Could not access the selected file.", XamlRoot).ConfigureAwait(true);
+                return;
+            }
+
+            tempPath = path != file.Path ? path : null;
+            _acceptBulkProgress = true;
+            var progress = new Progress<BulkImportProgress>(ApplyBulkUploadProgress);
+            var result = await vm.ImportBulkTemplatesFromFileAsync(path, progress).ConfigureAwait(true);
+            _acceptBulkProgress = false;
+
+            var uploaded = result.TotalCount > 0 ? result.UploadedCount : _bulkUploaded;
+            var total = result.TotalCount > 0 ? result.TotalCount : _bulkUploadTotal;
+            var percent = total <= 0
+                ? 0
+                : (int)Math.Clamp(Math.Round(uploaded * 100.0 / total, MidpointRounding.AwayFromZero), 0, 100);
+
+            var summaryParts = new List<string>();
+            if (total > 0)
+            {
+                summaryParts.Add($"{uploaded}/{total} is uploaded ({percent}%).");
+            }
+
+            if (result.CreatedCount > 0)
+            {
+                summaryParts.Add($"Created {result.CreatedCount} template(s).");
+            }
+
+            if (result.ImportedRowCount > 0)
+            {
+                summaryParts.Add($"Imported {result.ImportedRowCount} data row(s).");
+            }
+
+            if (result.SkippedCount > 0)
+            {
+                summaryParts.Add($"Matched {result.SkippedCount} existing template name(s) (data may still have been added).");
+            }
+
+            var summary = summaryParts.Count > 0
+                ? string.Join(" ", summaryParts)
+                : "No templates or rows were imported.";
+
+            if (result.Errors.Count > 0)
+            {
+                var detail = string.Join("\n", result.Errors.Take(8));
+                if (result.Errors.Count > 8)
+                {
+                    detail += $"\n…and {result.Errors.Count - 8} more.";
+                }
+
+                SetImportStatus(
+                    "Import finished with notes.",
+                    summary,
+                    isActive: false,
+                    completed: total > 0 ? uploaded : null,
+                    total: total > 0 ? total : null);
+                await ShowBulkImportDialogAsync($"{summary}\n\n{detail}", XamlRoot).ConfigureAwait(true);
+            }
+            else
+            {
+                SetImportStatus(
+                    "Import complete.",
+                    summary,
+                    isActive: false,
+                    completed: total > 0 ? uploaded : null,
+                    total: total > 0 ? total : null);
+                await ShowBulkImportDialogAsync(summary, XamlRoot).ConfigureAwait(true);
+            }
+
+            if (result.HasWork)
+            {
+                RefreshTemplatesListSource();
+            }
+        }
+        catch (Exception ex)
+        {
+            SetImportStatus("Import failed.", ex.Message, isActive: false, completed: _bulkUploadTotal > 0 ? _bulkUploaded : null, total: _bulkUploadTotal > 0 ? _bulkUploadTotal : null);
+            await ShowBulkImportDialogAsync($"Import failed:\n{ex.Message}", XamlRoot).ConfigureAwait(true);
+        }
+        finally
+        {
+            _acceptBulkProgress = false;
+            SetImportStatus(null);
+            BulkUploadButton.ClearValue(Control.IsEnabledProperty);
+            _bulkUploadRunning = false;
+            if (!string.IsNullOrWhiteSpace(tempPath) && File.Exists(tempPath))
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }
+    }
+
+    private void ApplyBulkUploadProgress(BulkImportProgress progress)
+    {
+        void Apply()
+        {
+            if (!_acceptBulkProgress)
+            {
+                return;
+            }
+
+            _bulkUploaded = progress.Completed;
+            _bulkUploadTotal = progress.Total;
+            var headline = progress.Total > 0 ? $"Uploading… {progress.Percent}%" : "Uploading…";
+            SetImportStatus(headline, progress.Detail, isActive: true, completed: progress.Completed, total: progress.Total);
+        }
+
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            Apply();
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(Apply);
+    }
+
+    private void HideTemplateBrowsingPanels()
+    {
+        FavouritesSubPageControl.Visibility = Visibility.Collapsed;
+        AllTemplatesPanel.Visibility = Visibility.Collapsed;
+    }
+
+    private void RefreshTemplatesListSource()
+    {
+        if (TemplateComposerControl.Visibility == Visibility.Visible)
+        {
+            return;
+        }
+
         if (DataContext is not TemplatesViewModel vm)
         {
             return;
         }
-        vm.StartNewCustomTemplateCommand.Execute(null);
-        vm.ColumnLabels.Clear();
-        vm.ColumnLabels.Add(new ColumnLabelDraft());
-        RefreshAllCanvasCellBorders();
-        CenterCanvasContent();
+
+        var list = vm.Templates
+            .OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (list.Count == 0)
+        {
+            AllTemplatesCarouselControl.Visibility = Visibility.Collapsed;
+            EmptyTemplatesHint.Text = "No analytics templates yet. Use Create New Template or Bulk Upload.";
+            EmptyTemplatesHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            EmptyTemplatesHint.Visibility = Visibility.Collapsed;
+            AllTemplatesCarouselControl.Visibility = Visibility.Visible;
+            AllTemplatesCarouselControl.Load(vm);
+        }
     }
 
-    private async void OnShowFavouritesInlineClick(object sender, RoutedEventArgs e)
+    private void OnTemplatesListItemClick(object sender, ItemClickEventArgs e)
     {
-        if (DataContext is TemplatesViewModel vm)
+        if (e.ClickedItem is not PartTemplateDefinition template)
         {
-            await FavouritesSubPageControl.ShowAsync(vm).ConfigureAwait(true);
+            return;
         }
+
+        App.Services.GetRequiredService<INavigationService>().Navigate(AppPage.TemplateData, template.Id);
     }
 
     private void OnTemplateCanvasPointerWheelChanged(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
@@ -229,6 +615,9 @@ public sealed partial class TemplatesPage : Page
             TemplateCanvasScaleTransform.ScaleY = _canvasZoom;
         }
 
+        if (ZoomLevelText is not null)
+            ZoomLevelText.Text = $"{(int)Math.Round(_canvasZoom * 100)}%";
+
         ClampCanvasTranslation();
     }
 
@@ -240,13 +629,25 @@ public sealed partial class TemplatesPage : Page
 
     private void OnPageKeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        if (e.Key != Windows.System.VirtualKey.Space)
+        if (e.Key == Windows.System.VirtualKey.Space)
         {
+            _isSpacePanMode = true;
+            e.Handled = true;
             return;
         }
-
-        _isSpacePanMode = true;
-        e.Handled = true;
+        if (e.Key == Windows.System.VirtualKey.Delete
+            && DataContext is TemplatesViewModel vm
+            && vm.IsCreatingTemplate)
+        {
+            var focused = Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(XamlRoot) as DependencyObject;
+            var draft = FindAncestorDataContext<ColumnLabelDraft>(focused);
+            if (draft is not null && vm.ColumnLabels.Count > 1)
+            {
+                vm.ColumnLabels.Remove(draft);
+                RefreshCanvasUiState(vm);
+                e.Handled = true;
+            }
+        }
     }
 
     private void OnPageKeyUp(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
@@ -276,28 +677,21 @@ public sealed partial class TemplatesPage : Page
         }
         _canvasBaseTranslateX = 0;
         _canvasBaseTranslateY = 0;
+        if (ZoomLevelText is not null)
+            ZoomLevelText.Text = "100%";
     }
 
     private void CenterCanvasContent()
     {
-        // Run after layout pass so ActualWidth/ActualHeight are valid.
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
             if (TemplateCanvasScrollViewer is null || TemplateCanvasItemsControl is null || TemplateCanvasTranslateTransform is null)
-            {
                 return;
-            }
-
-            var viewportWidth = TemplateCanvasScrollViewer.ActualWidth;
             var viewportHeight = TemplateCanvasScrollViewer.ActualHeight;
-            var contentWidth = TemplateCanvasItemsControl.ActualWidth * _canvasZoom;
             var contentHeight = TemplateCanvasItemsControl.ActualHeight * _canvasZoom;
-            if (viewportWidth <= 0 || viewportHeight <= 0 || contentWidth <= 0 || contentHeight <= 0)
-            {
+            if (viewportHeight <= 0 || contentHeight <= 0)
                 return;
-            }
-
-            TemplateCanvasTranslateTransform.X = (viewportWidth - contentWidth) / 2.0;
+            TemplateCanvasTranslateTransform.X = 24;
             TemplateCanvasTranslateTransform.Y = (viewportHeight - contentHeight) / 2.0;
             _canvasBaseTranslateX = TemplateCanvasTranslateTransform.X;
             _canvasBaseTranslateY = TemplateCanvasTranslateTransform.Y;
@@ -318,30 +712,19 @@ public sealed partial class TemplatesPage : Page
     private void ClampCanvasTranslation()
     {
         if (TemplateCanvasTranslateTransform is null || TemplateCanvasItemsControl is null || TemplateCanvasScrollViewer is null)
-        {
             return;
-        }
-
-        var viewportWidth = TemplateCanvasScrollViewer.ActualWidth;
         var viewportHeight = TemplateCanvasScrollViewer.ActualHeight;
-        var contentWidth = TemplateCanvasItemsControl.ActualWidth * _canvasZoom;
         var contentHeight = TemplateCanvasItemsControl.ActualHeight * _canvasZoom;
-
-        if (viewportWidth <= 0 || viewportHeight <= 0 || contentWidth <= 0 || contentHeight <= 0)
-        {
+        if (viewportHeight <= 0 || contentHeight <= 0)
             return;
+        const double verticalPadding = 24;
+        var minY = -(contentHeight - verticalPadding);
+        var maxY = viewportHeight - verticalPadding;
+        if (contentHeight <= viewportHeight)
+        {
+            minY = 0;
+            maxY = viewportHeight - contentHeight;
         }
-
-        const double padding = 80;
-        var xRange = Math.Max(0, (contentWidth - viewportWidth) / 2) + padding;
-        var yRange = Math.Max(0, (contentHeight - viewportHeight) / 2) + padding;
-
-        var minX = _canvasBaseTranslateX - xRange;
-        var maxX = _canvasBaseTranslateX + xRange;
-        var minY = _canvasBaseTranslateY - yRange;
-        var maxY = _canvasBaseTranslateY + yRange;
-
-        TemplateCanvasTranslateTransform.X = Math.Clamp(TemplateCanvasTranslateTransform.X, minX, maxX);
         TemplateCanvasTranslateTransform.Y = Math.Clamp(TemplateCanvasTranslateTransform.Y, minY, maxY);
     }
 
@@ -389,32 +772,98 @@ public sealed partial class TemplatesPage : Page
 
     private void OnCanvasInsertLeftClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: ColumnLabelDraft draft } || DataContext is not TemplatesViewModel vm)
-        {
-            return;
-        }
-
+        if (DataContext is not TemplatesViewModel vm) return;
+        var draft = (sender as FrameworkElement)?.DataContext as ColumnLabelDraft;
+        if (draft is null) return;
         var index = vm.ColumnLabels.IndexOf(draft);
-        if (index < 0)
-        {
-            return;
-        }
-
+        if (index < 0) return;
         vm.ColumnLabels.Insert(index, new ColumnLabelDraft());
         RefreshAllCanvasCellBorders();
         SyncCanvasBaseToCurrentTranslation();
+        RefreshCanvasUiState(vm);
     }
 
     private void OnCanvasInsertRightClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { DataContext: ColumnLabelDraft draft } || DataContext is not TemplatesViewModel vm)
+        if (DataContext is not TemplatesViewModel vm) return;
+        var draft = (sender as FrameworkElement)?.DataContext as ColumnLabelDraft;
+        if (draft is null) return;
+        var index = vm.ColumnLabels.IndexOf(draft);
+        if (index < 0) return;
+        vm.ColumnLabels.Insert(index + 1, new ColumnLabelDraft());
+        RefreshAllCanvasCellBorders();
+        SyncCanvasBaseToCurrentTranslation();
+        RefreshCanvasUiState(vm);
+    }
+
+    private void OnCanvasDeleteColumnClick(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not TemplatesViewModel vm) return;
+        if (vm.ColumnLabels.Count <= 1) return;
+        var draft = (sender as FrameworkElement)?.DataContext as ColumnLabelDraft;
+        if (draft is null) return;
+        vm.ColumnLabels.Remove(draft);
+        RefreshCanvasUiState(vm);
+    }
+
+    private void OnAddFieldRowClick(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not TemplatesViewModel vm) return;
+        vm.ColumnLabels.Add(new ColumnLabelDraft());
+        RefreshCanvasUiState(vm);
+    }
+
+    private void RefreshCanvasUiState(TemplatesViewModel vm)
+    {
+        var count = vm.ColumnLabels.Count;
+        if (FieldCountText is not null)
+            FieldCountText.Text = count == 1 ? "1 field" : $"{count} fields";
+        if (CanvasEmptyState is not null)
+            CanvasEmptyState.Visibility = count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        WireCanvasInputChrome();
+    }
+
+    private bool ShouldUseLightCanvasChrome() =>
+        !App.Services.GetRequiredService<IThemeService>().IsDark;
+
+    private void WireCanvasInputChrome()
+    {
+        if (!ShouldUseLightCanvasChrome())
         {
             return;
         }
 
-        vm.InsertColumnAfterCommand.Execute(draft);
-        RefreshAllCanvasCellBorders();
-        SyncCanvasBaseToCurrentTranslation();
+        foreach (var box in FindVisualChildren<TextBox>(TemplateCanvasScrollViewer))
+        {
+            UiResourceHelper.WirePersistentLightTextBox(box);
+        }
+
+        foreach (var combo in FindVisualChildren<ComboBox>(TemplateCanvasScrollViewer))
+        {
+            UiResourceHelper.WirePersistentLightComboBox(combo);
+        }
+    }
+
+    private void OnCanvasTextBoxLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is TextBox box && ShouldUseLightCanvasChrome())
+        {
+            UiResourceHelper.WirePersistentLightTextBox(box);
+        }
+    }
+
+    private void OnCanvasComboBoxLoaded(object sender, RoutedEventArgs e)
+    {
+        if (sender is ComboBox combo && ShouldUseLightCanvasChrome())
+        {
+            UiResourceHelper.WirePersistentLightComboBox(combo);
+        }
+    }
+
+    private void OnZoomResetClick(object sender, RoutedEventArgs e)
+    {
+        ResetCanvasView();
+        CenterCanvasContent();
     }
 
     private void OnAddDropdownOptionClick(object sender, RoutedEventArgs e)
@@ -453,9 +902,9 @@ public sealed partial class TemplatesPage : Page
     private void OnCanvasCellBorderLoaded(object sender, RoutedEventArgs e)
     {
         if (sender is Border border)
-        {
             ApplyCanvasCellEdgeStyling(border);
-        }
+        if (DataContext is TemplatesViewModel vm)
+            RefreshCanvasUiState(vm);
     }
 
     private void RefreshAllCanvasCellBorders()
@@ -540,17 +989,6 @@ public sealed partial class TemplatesPage : Page
         return null;
     }
 
-    private async void OnFavouritesBackRequested(object? sender, EventArgs e)
-    {
-        if (DataContext is not TemplatesViewModel vm)
-        {
-            return;
-        }
-
-        await FavouritesSubPageControl.PlayExitAsync().ConfigureAwait(true);
-        vm.HideFavouritesCommand.Execute(null);
-    }
-
     private void OnDataContextChanged(FrameworkElement sender, DataContextChangedEventArgs args)
     {
         if (_boundVm is not null)
@@ -577,32 +1015,22 @@ public sealed partial class TemplatesPage : Page
         if (e.PropertyName == nameof(TemplatesViewModel.FavouritesStoreVersion))
         {
             UpdateFavoriteStars();
+
+            // If the All Templates panel is open, rebuild it so star states stay in sync
+            if (AllTemplatesPanel.Visibility == Visibility.Visible)
+            {
+                RefreshTemplatesListSource();
+            }
         }
     }
 
     private void UpdateFavoriteStars()
     {
-        if (DataContext is not TemplatesViewModel vm)
+        // The AllTemplatesCarousel manages its own star state via its card buttons.
+        // Reload the carousel so all cards reflect the latest favourite state.
+        if (DataContext is TemplatesViewModel vm && AllTemplatesCarouselControl.Visibility == Visibility.Visible)
         {
-            return;
-        }
-
-        // Find the ListView and update all star buttons
-        var listView = FindName("TemplatesList") as ListView;
-        if (listView?.Items != null)
-        {
-            // Force refresh of the ListView items
-            foreach (var item in listView.Items)
-            {
-                if (item is PartTemplateDefinition template)
-                {
-                    var container = listView.ContainerFromItem(item) as ListViewItem;
-                    if (container != null)
-                    {
-                        UpdateStarForContainer(container, template);
-                    }
-                }
-            }
+            AllTemplatesCarouselControl.Load(vm);
         }
     }
 
@@ -652,12 +1080,7 @@ public sealed partial class TemplatesPage : Page
             var icon = FindChildOfType<FontIcon>(button);
             if (icon != null)
             {
-                // Ensure favorites are loaded before checking
                 var isFavorite = vm.IsFavouriteFor(template.Id);
-                
-                // Debug log to check if favorites are working
-                System.Diagnostics.Debug.WriteLine($"Template {template.Name} (ID: {template.Id}) - IsFavorite: {isFavorite}");
-                
                 icon.Glyph = isFavorite ? "\uE735" : "\uE734";
                 
                 if (isFavorite)
@@ -690,31 +1113,20 @@ public sealed partial class TemplatesPage : Page
                     var icon = FindChildOfType<FontIcon>(button);
                     if (icon != null)
                     {
-                        icon.Glyph = isFavorite ? "\uE735" : "\uE734"; // Filled vs outline star
-                        
-                        // Use theme colors
-                        if (isFavorite)
-                        {
-                            icon.Foreground = new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 31, 122, 224)); // #1F7AE0
-                        }
-                        else
-                        {
-                            icon.Foreground = Application.Current.Resources["TextSecondaryBrush"] as SolidColorBrush;
-                        }
-                        
-                        System.Diagnostics.Debug.WriteLine($"Star immediately updated for {template.Name}: {(isFavorite ? "Filled" : "Empty")}");
+                        icon.Glyph = isFavorite ? "\uE735" : "\uE734";
+                        icon.Foreground = isFavorite
+                            ? new SolidColorBrush(Microsoft.UI.ColorHelper.FromArgb(255, 31, 122, 224))
+                            : Application.Current.Resources["TextSecondaryBrush"] as SolidColorBrush;
                     }
 
-                    // Also update all other stars to ensure consistency (delayed)
                     DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                     {
                         UpdateFavoriteStars();
                     });
                 }
-                catch (Exception ex)
+                catch
                 {
-                    // Log error but don't crash
-                    System.Diagnostics.Debug.WriteLine($"Error toggling favorite: {ex.Message}");
+                    // Silently ignore favorite toggle errors
                 }
             }
         }
@@ -1055,6 +1467,37 @@ public sealed partial class TemplatesPage : Page
         _ = await err.ShowAsync();
     }
 
+    private static async Task ShowBulkImportDialogAsync(string message, XamlRoot xamlRoot)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = "Bulk upload",
+            Content = new TextBlock { Text = message, TextWrapping = TextWrapping.WrapWholeWords },
+            CloseButtonText = "OK",
+            XamlRoot = xamlRoot,
+        };
+        _ = await dialog.ShowAsync();
+    }
+
+    private static async Task<string?> ResolvePickerFilePathAsync(StorageFile file)
+    {
+        if (!string.IsNullOrWhiteSpace(file.Path) && File.Exists(file.Path))
+        {
+            return file.Path;
+        }
+
+        var tempDir = Path.Combine(Path.GetTempPath(), "PartFinderBulkImport");
+        Directory.CreateDirectory(tempDir);
+        var tempPath = Path.Combine(tempDir, $"{Guid.NewGuid():N}_{file.Name}");
+        using (var source = await file.OpenStreamForReadAsync().ConfigureAwait(true))
+        await using (var dest = File.Create(tempPath))
+        {
+            await source.CopyToAsync(dest).ConfigureAwait(true);
+        }
+
+        return tempPath;
+    }
+
     private sealed class RuleRowUi
     {
         public RuleRowUi(ComboBox targetField, ComboBox sourceField, TextBox literalTb)
@@ -1267,7 +1710,12 @@ public sealed partial class TemplatesPage : Page
         var finalHeadline = string.Equals(status.Status, "completed", StringComparison.OrdinalIgnoreCase)
             ? "Import completed."
             : "Import finished with issues.";
-        SetImportStatus(finalHeadline, $"Processed {status.ProcessedRows}/{status.TotalRows}, failed {status.FailedRows}.", isActive: false);
+        SetImportStatus(
+            finalHeadline,
+            $"Processed {status.ProcessedRows}/{status.TotalRows}, failed {status.FailedRows}.",
+            isActive: false,
+            completed: status.ProcessedRows,
+            total: status.TotalRows);
         await ShowSimpleDialogAsync(summary, XamlRoot).ConfigureAwait(true);
     }
 
@@ -1375,9 +1823,11 @@ public sealed partial class TemplatesPage : Page
             }
 
             SetImportStatus(
-                $"Import {status.Status}...",
+                $"Import {status.Status}... {FormatUploadPercent(status.ProcessedRows, status.TotalRows)}%",
                 $"Processed {status.ProcessedRows}/{status.TotalRows}, failed {status.FailedRows}.",
-                isActive: true);
+                isActive: true,
+                completed: status.ProcessedRows,
+                total: status.TotalRows);
 
             if (string.Equals(status.Status, "completed", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(status.Status, "failed", StringComparison.OrdinalIgnoreCase))
@@ -1389,9 +1839,15 @@ public sealed partial class TemplatesPage : Page
         return null;
     }
 
-    private void SetImportStatus(string? headline, string? detail = null, bool isActive = false)
+    private void SetImportStatus(
+        string? headline,
+        string? detail = null,
+        bool isActive = false,
+        int? completed = null,
+        int? total = null)
     {
-        if (ImportStatusPanel is null || ImportProgressRing is null || ImportStatusText is null || ImportStatusDetailText is null)
+        if (ImportStatusPanel is null || ImportProgressRing is null || ImportStatusText is null || ImportStatusDetailText is null
+            || ImportProgressBar is null || ImportPercentText is null || ImportCountText is null)
         {
             return;
         }
@@ -1400,14 +1856,55 @@ public sealed partial class TemplatesPage : Page
         {
             ImportStatusPanel.Visibility = Visibility.Collapsed;
             ImportProgressRing.IsActive = false;
+            ImportProgressRing.Visibility = Visibility.Collapsed;
+            ImportProgressBar.Visibility = Visibility.Collapsed;
+            ImportProgressBar.IsIndeterminate = false;
+            ImportProgressBar.Value = 0;
+            ImportPercentText.Visibility = Visibility.Collapsed;
+            ImportPercentText.Text = string.Empty;
+            ImportCountText.Visibility = Visibility.Collapsed;
+            ImportCountText.Text = string.Empty;
             ImportStatusText.Text = string.Empty;
             ImportStatusDetailText.Text = string.Empty;
             return;
         }
 
+        var hasCount = completed is int && total is int overall && overall > 0;
+        var percent = hasCount ? FormatUploadPercent(completed!.Value, total!.Value) : 0;
+
         ImportStatusPanel.Visibility = Visibility.Visible;
-        ImportProgressRing.IsActive = isActive;
         ImportStatusText.Text = headline;
         ImportStatusDetailText.Text = detail ?? string.Empty;
+
+        if (hasCount)
+        {
+            ImportProgressRing.IsActive = false;
+            ImportProgressRing.Visibility = Visibility.Collapsed;
+            ImportProgressBar.Visibility = Visibility.Visible;
+            ImportProgressBar.IsIndeterminate = false;
+            ImportProgressBar.Value = percent;
+            ImportPercentText.Visibility = Visibility.Visible;
+            ImportPercentText.Text = $"{percent}%";
+            ImportCountText.Visibility = Visibility.Visible;
+            ImportCountText.Text = $"{completed}/{total} is uploaded";
+            return;
+        }
+
+        ImportProgressBar.Visibility = Visibility.Collapsed;
+        ImportProgressBar.Value = 0;
+        ImportPercentText.Visibility = Visibility.Collapsed;
+        ImportCountText.Visibility = Visibility.Collapsed;
+        ImportProgressRing.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        ImportProgressRing.IsActive = isActive;
+    }
+
+    private static int FormatUploadPercent(int completed, int total)
+    {
+        if (total <= 0)
+        {
+            return 0;
+        }
+
+        return (int)Math.Clamp(Math.Round(completed * 100.0 / total, MidpointRounding.AwayFromZero), 0, 100);
     }
 }

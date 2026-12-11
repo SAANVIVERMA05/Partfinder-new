@@ -52,51 +52,10 @@
         </Grid.RenderTransform>
 
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="0" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="80" />
         </Grid.RowDefinitions>
-
-        <!-- ── Header: Buttons ── -->
-        <Grid Grid.Row="0" Margin="24,20,24,0" Visibility="Collapsed">
-            <!-- Back to Templates Button -->
-            <Button HorizontalAlignment="Left"
-                    Padding="16,10"
-                    CornerRadius="10"
-                    BorderBrush="{StaticResource BorderDefaultBrush}"
-                    BorderThickness="1"
-                    Background="{StaticResource CardBackgroundBrush}"
-                    Click="OnBackToTemplatesClick"
-                    AutomationProperties.Name="Back to Templates">
-                <Button.Resources>
-                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource ElevatedCardBackgroundColor}" />
-                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{StaticResource TextPrimaryColor}" />
-                </Button.Resources>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon Glyph="&#xE72B;" FontSize="14" Foreground="{StaticResource TextSecondaryBrush}" />
-                    <TextBlock Text="Back to Templates" FontSize="14" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" />
-                </StackPanel>
-            </Button>
-            
-            <!-- New Template Button -->
-            <Button HorizontalAlignment="Right"
-                    Padding="16,10"
-                    CornerRadius="10"
-                    BorderBrush="{StaticResource BorderDefaultBrush}"
-                    BorderThickness="1"
-                    Background="{StaticResource CardBackgroundBrush}"
-                    Click="OnNewTemplateClick"
-                    AutomationProperties.Name="New Template">
-                <Button.Resources>
-                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource ElevatedCardBackgroundColor}" />
-                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{StaticResource AccentPrimaryColor}" />
-                </Button.Resources>
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon Glyph="&#xE710;" FontSize="14" Foreground="{StaticResource AccentPrimaryBrush}" />
-                    <TextBlock Text="New Template" FontSize="14" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" />
-                </StackPanel>
-            </Button>
-        </Grid>
 
         <!-- ── Empty State ── -->
         <StackPanel
@@ -106,7 +65,6 @@
             VerticalAlignment="Center"
             Visibility="{Binding IsEmpty, Converter={StaticResource BoolToVisibilityConverter}}">
 
-            <!-- Animated icon circle -->
             <Border Width="120" Height="120" CornerRadius="60"
                     Background="{StaticResource CardBackgroundBrush}"
                     BorderBrush="{StaticResource BorderDefaultBrush}" BorderThickness="2"
@@ -118,84 +76,95 @@
             </Border>
 
             <StackPanel Spacing="12" HorizontalAlignment="Center">
-                <TextBlock Text="Your favourites empty" FontSize="28" FontWeight="SemiBold" 
+                <TextBlock Text="Your favourites empty" FontSize="28" FontWeight="SemiBold"
                           HorizontalAlignment="Center" Foreground="{StaticResource TextPrimaryBrush}" />
-                <TextBlock Text="Star your favorite templates to see them here."
+                <TextBlock Text="Star your favourite templates to see them here."
                            FontSize="15" Foreground="{StaticResource TextTertiaryBrush}"
                            HorizontalAlignment="Center" TextAlignment="Center"
                            MaxWidth="400" TextWrapping="WrapWholeWords" />
             </StackPanel>
         </StackPanel>
 
-        <!-- ── Horizontal Carousel ── -->
+        <!-- ── Carousel canvas (full height, clipped) ── -->
         <Canvas
             x:Name="CarouselCanvas"
             Grid.Row="1"
             HorizontalAlignment="Stretch"
-            VerticalAlignment="Center"
-            Height="460"
+            VerticalAlignment="Stretch"
             Visibility="{Binding IsEmpty, Converter={StaticResource InvertedBoolToVisibilityConverter}}">
-            <!-- Cards will be positioned absolutely here -->
+            <Canvas.Clip>
+                <RectangleGeometry x:Name="CarouselClip" />
+            </Canvas.Clip>
+            <!-- Cards positioned absolutely in code-behind -->
         </Canvas>
 
-        <!-- ── Bottom Navigation ── -->
-        <StackPanel Grid.Row="2"
-                   Spacing="20"
-                   HorizontalAlignment="Center"
-                   Margin="0,0,0,40"
-                   Visibility="{Binding IsEmpty, Converter={StaticResource InvertedBoolToVisibilityConverter}}">
+        <!-- ── Bottom bar: counter + prev/next buttons ── -->
+        <Grid Grid.Row="2"
+              Margin="0,0,0,0"
+              Visibility="{Binding IsEmpty, Converter={StaticResource InvertedBoolToVisibilityConverter}}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
 
-            <!-- Counter -->
-            <TextBlock Text="{Binding IndexLabel}"
-                      FontSize="14"
-                      Foreground="{StaticResource TextTertiaryBrush}"
-                      HorizontalAlignment="Center"
-                      FontWeight="Medium" />
+            <!-- Counter label centred -->
+            <TextBlock Grid.Column="0" Grid.ColumnSpan="5"
+                       Text="{Binding IndexLabel}"
+                       FontSize="14"
+                       Foreground="{StaticResource TextTertiaryBrush}"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       FontWeight="Medium"
+                       Margin="0,0,0,0" />
 
-            <!-- Navigation Buttons -->
-            <StackPanel Orientation="Horizontal" Spacing="16" HorizontalAlignment="Center">
-                <!-- Prev Button -->
-                <Button x:Name="PrevButton"
-                        Width="100" Height="44"
-                        Background="{StaticResource CardBackgroundBrush}"
-                        BorderBrush="{StaticResource BorderDefaultBrush}"
-                        BorderThickness="1.5"
-                        CornerRadius="22"
-                        IsEnabled="{Binding CanGoPrevious}"
-                        Click="OnPreviousClick"
-                        AutomationProperties.Name="Previous template">
-                    <Button.Resources>
-                        <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource ElevatedCardBackgroundColor}" />
-                        <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{StaticResource AccentPrimaryColor}" />
-                    </Button.Resources>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <FontIcon Glyph="&#xE76B;" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
-                        <TextBlock Text="Prev" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" />
-                    </StackPanel>
-                </Button>
+            <!-- Prev button -->
+            <Button x:Name="PrevButton"
+                    Grid.Column="1"
+                    Width="36" Height="36"
+                    Padding="0"
+                    Margin="0,0,12,0"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    CornerRadius="18"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    IsEnabled="{Binding CanGoPrevious}"
+                    Click="OnPreviousClick"
+                    AutomationProperties.Name="Previous template">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="Transparent" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="Transparent" />
+                </Button.Resources>
+                <FontIcon Glyph="&#xE76B;" FontSize="18" Foreground="White" />
+            </Button>
 
-                <!-- Next Button -->
-                <Button x:Name="NextButton"
-                        Width="100" Height="44"
-                        Background="{StaticResource CardBackgroundBrush}"
-                        BorderBrush="{StaticResource BorderDefaultBrush}"
-                        BorderThickness="1.5"
-                        CornerRadius="22"
-                        IsEnabled="{Binding CanGoNext}"
-                        Click="OnNextClick"
-                        AutomationProperties.Name="Next template">
-                    <Button.Resources>
-                        <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="{StaticResource ElevatedCardBackgroundColor}" />
-                        <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="{StaticResource AccentPrimaryColor}" />
-                    </Button.Resources>
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="Next" FontSize="15" Foreground="{StaticResource TextPrimaryBrush}" FontWeight="Medium" />
-                        <FontIcon Glyph="&#xE76C;" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
-                    </StackPanel>
-                </Button>
-            </StackPanel>
+            <!-- Spacer -->
+            <Border Grid.Column="2" Width="50" />
 
-        </StackPanel>
+            <!-- Next button -->
+            <Button x:Name="NextButton"
+                    Grid.Column="3"
+                    Width="36" Height="36"
+                    Padding="0"
+                    Margin="12,0,0,0"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    CornerRadius="18"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    IsEnabled="{Binding CanGoNext}"
+                    Click="OnNextClick"
+                    AutomationProperties.Name="Next template">
+                <Button.Resources>
+                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="Transparent" />
+                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="Transparent" />
+                </Button.Resources>
+                <FontIcon Glyph="&#xE76C;" FontSize="18" Foreground="White" />
+            </Button>
+        </Grid>
 
     </Grid>
 </UserControl>

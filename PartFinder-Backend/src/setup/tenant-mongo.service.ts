@@ -137,6 +137,8 @@ export class TenantMongoService implements OnModuleDestroy {
       role: string;
       partsAllTemplates: boolean;
       allowedTemplateIds: string[];
+      templatePermissions?: any;
+      masterDataPermissions?: any;
       temporaryPasswordHash: string;
       invitedAtUtc: Date;
     },
@@ -144,5 +146,11 @@ export class TenantMongoService implements OnModuleDestroy {
     const c = await this.getConnection(uri);
     const coll = this.orgAppUsersCollection(c);
     await coll.insertOne(user);
+  }
+
+  async listOrgAppUsers(uri: string) {
+    const c = await this.getConnection(uri);
+    const coll = this.orgAppUsersCollection(c);
+    return coll.find({}).sort({ invitedAtUtc: -1 }).toArray();
   }
 }

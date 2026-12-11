@@ -1,166 +1,669 @@
-﻿<Page
+<Page
     x:Class="PartFinder.Views.Pages.MasterDataPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:components="using:PartFinder.Views.Components"
-    xmlns:converters="using:PartFinder.Converters">
+    xmlns:converters="using:PartFinder.Converters"
+    xmlns:models="using:PartFinder.Models">
     <Page.Resources>
         <converters:BoolToVisibilityConverter x:Key="BoolToVisibilityConverter" />
         <converters:InvertedBoolToVisibilityConverter x:Key="InvertedBoolToVisibilityConverter" />
         <converters:StringToVisibilityConverter x:Key="StringToVisibilityConverter" />
+        <Style x:Key="ToolbarSegmentButtonStyle" TargetType="Button" BasedOn="{StaticResource GhostButtonStyle}">
+            <Setter Property="Width" Value="40" />
+            <Setter Property="Height" Value="40" />
+            <Setter Property="MinHeight" Value="40" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+        </Style>
+        <Style x:Key="ToolbarConfirmButtonStyle" TargetType="Button" BasedOn="{StaticResource ToolbarSegmentButtonStyle}">
+            <Setter Property="Width" Value="44" />
+            <Setter Property="Background" Value="{StaticResource SuccessBrush}" />
+            <Setter Property="Foreground" Value="{StaticResource TextOnAccentBrush}" />
+            <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+        </Style>
+        <Style x:Key="MasterDataPageTitleStyle" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="24" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+        </Style>
+        <Style x:Key="CatalogNavListViewItemStyle" TargetType="ListViewItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Padding" Value="10,4,6,4" />
+            <Setter Property="Margin" Value="0,2" />
+            <Setter Property="MinHeight" Value="40" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
     </Page.Resources>
 
-    <Grid x:Name="RootGrid" Padding="20" Background="{StaticResource PageBackgroundBrush}">
+    <Grid x:Name="RootGrid" Padding="20" Background="Transparent" Transitions="{StaticResource LuxuryPanelTransitions}">
         <Grid.ColumnDefinitions>
+            <ColumnDefinition x:Name="CatalogNavColumn" Width="0" />
             <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="320" />
         </Grid.ColumnDefinitions>
+
+        <Border
+            x:Name="CatalogSidebar"
+            Grid.Column="0"
+            MinWidth="200"
+            MaxWidth="260"
+            Margin="0,0,16,0"
+            Padding="12,16"
+            Background="{StaticResource ShellSidebarBrush}"
+            BorderBrush="{StaticResource BorderDefaultBrush}"
+            BorderThickness="1"
+            CornerRadius="12"
+            Visibility="Collapsed">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Spacing="6">
+                    <Grid Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            Grid.Column="0"
+                            Text="CATALOG"
+                            FontSize="10"
+                            FontWeight="Bold"
+                            CharacterSpacing="80"
+                            Foreground="{StaticResource TextTertiaryBrush}"
+                            VerticalAlignment="Center"
+                            Margin="4,0,0,0" />
+                        <Button
+                            Grid.Column="1"
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            FontSize="11"
+                            Padding="10,6"
+                            MinHeight="32"
+                            Click="OnAddCatalogClicked"
+                            Visibility="{Binding CanAddMasterDataCatalog, Converter={StaticResource BoolToVisibilityConverter}}"
+                            ToolTipService.ToolTip="Add a new master data catalog">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <FontIcon Glyph="&#xE710;" FontSize="11" />
+                                <TextBlock Text="Add" FontSize="11" />
+                            </StackPanel>
+                        </Button>
+                    </Grid>
+                    <ListView
+                        x:Name="CatalogListView"
+                        SelectionMode="Single"
+                        IsItemClickEnabled="True"
+                        ItemsSource="{Binding DataTemplates}"
+                        SelectedItem="{Binding SelectedDataTemplate, Mode=TwoWay}"
+                        ItemContainerStyle="{StaticResource CatalogNavListViewItemStyle}">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="models:PartTemplateDefinition">
+                                <Grid ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock
+                                        Grid.Column="0"
+                                        Text="{x:Bind Name}"
+                                        FontSize="13"
+                                        FontWeight="SemiBold"
+                                        Foreground="{StaticResource TextSecondaryBrush}"
+                                        TextWrapping="WrapWholeWords"
+                                        VerticalAlignment="Center" />
+                                    <Button
+                                        x:Name="CatalogActionsButton"
+                                        Grid.Column="1"
+                                        Width="24"
+                                        Height="24"
+                                        MinWidth="24"
+                                        MinHeight="24"
+                                        Padding="0"
+                                        VerticalAlignment="Center"
+                                        CornerRadius="6"
+                                        Background="Transparent"
+                                        BorderBrush="{StaticResource BorderDefaultBrush}"
+                                        BorderThickness="1"
+                                        ToolTipService.ToolTip="Catalog actions">
+                                        <FontIcon
+                                            Glyph="&#xE712;"
+                                            FontSize="10"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
+                                            RenderTransformOrigin="0.5,0.5">
+                                            <FontIcon.RenderTransform>
+                                                <RotateTransform Angle="90" />
+                                            </FontIcon.RenderTransform>
+                                        </FontIcon>
+                                        <Button.Flyout>
+                                            <MenuFlyout
+                                                Placement="BottomEdgeAlignedRight"
+                                                Opening="OnCatalogActionsFlyoutOpening">
+                                                <MenuFlyout.MenuFlyoutPresenterStyle>
+                                                    <Style TargetType="MenuFlyoutPresenter">
+                                                        <Setter Property="MinWidth" Value="140" />
+                                                        <Setter Property="Padding" Value="2" />
+                                                    </Style>
+                                                </MenuFlyout.MenuFlyoutPresenterStyle>
+                                                <MenuFlyoutItem
+                                                    x:Name="CatalogFavouriteMenuItem"
+                                                    Text="Add to favourites"
+                                                    FontSize="12"
+                                                    MinHeight="28"
+                                                    Padding="8,4"
+                                                    Click="OnCatalogFavouriteClick">
+                                                    <MenuFlyoutItem.Icon>
+                                                        <FontIcon
+                                                            x:Name="CatalogFavouriteIcon"
+                                                            Glyph="&#xE734;"
+                                                            FontSize="12"
+                                                            Foreground="#FFC107" />
+                                                    </MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
+                                                <MenuFlyoutItem
+                                                    x:Name="CatalogDeleteMenuItem"
+                                                    Text="Delete catalog"
+                                                    FontSize="12"
+                                                    MinHeight="28"
+                                                    Padding="8,4"
+                                                    Foreground="{StaticResource DangerBrush}"
+                                                    Visibility="Collapsed"
+                                                    Click="OnCatalogDeleteClick">
+                                                    <MenuFlyoutItem.Icon>
+                                                        <FontIcon
+                                                            Glyph="&#xE74D;"
+                                                            FontSize="12"
+                                                            Foreground="{StaticResource DangerBrush}" />
+                                                    </MenuFlyoutItem.Icon>
+                                                </MenuFlyoutItem>
+                                            </MenuFlyout>
+                                        </Button.Flyout>
+                                    </Button>
+                                </Grid>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <Grid x:Name="MainContentPane" Grid.Column="1">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
+            <RowDefinition Height="*" MinHeight="200" />
         </Grid.RowDefinitions>
 
-        <!-- Header -->
-        <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2" Margin="0,0,0,10">
-            <TextBlock Text="MASTER DATA" FontSize="10" Foreground="{StaticResource AccentPrimaryBrush}" CharacterSpacing="100" FontWeight="SemiBold" />
-            <TextBlock Text="Reference Data Manager" FontSize="22" FontWeight="SemiBold" />
-            <TextBlock Text="Manage shared reference data used across all templates. Select a template, review rows and switch to edit mode to make changes." FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="WrapWholeWords" />
-        </StackPanel>
+        <Button
+            x:Name="BackFromEditButton"
+            Grid.Row="0"
+            Style="{StaticResource GhostButtonStyle}"
+            Padding="8,4"
+            HorizontalAlignment="Left"
+            Margin="0,0,0,8"
+            Click="OnBackFromEditClick"
+            Visibility="{Binding ShowSpreadsheetEditChrome, Converter={StaticResource BoolToVisibilityConverter}}">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+                <FontIcon Glyph="&#xE72B;" FontSize="12" />
+                <TextBlock Text="Back to template data" FontSize="12" />
+            </StackPanel>
+        </Button>
 
-        <!-- Controls bar -->
-        <Border Grid.Row="1" Grid.Column="0" Margin="0,0,0,0" Padding="14,10" CornerRadius="4" Background="{StaticResource CardBackgroundBrush}" BorderBrush="{StaticResource BorderDefaultBrush}" BorderThickness="1" Translation="0,0,32">
-                            <Border.Shadow><ThemeShadow/></Border.Shadow>
-                            <Grid RowSpacing="8" ColumnSpacing="10">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
+        <Grid x:Name="PageTitleHeaderGrid" Grid.Row="1" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
 
-                <ComboBox
-                    Grid.Row="0"
-                    MinWidth="260"
-                    HorizontalAlignment="Left"
+            <StackPanel
+                x:Name="StandalonePageTitlePanel"
+                Grid.Column="0"
+                Spacing="4"
+                VerticalAlignment="Center"
+                Visibility="{Binding IsEmbeddedLinkedBrowse, Converter={StaticResource InvertedBoolToVisibilityConverter}}">
+                <TextBlock Text="Master Data" Style="{StaticResource MasterDataPageTitleStyle}" />
+                <TextBlock
+                    Text="{Binding SelectedDataTemplate.Name}"
                     FontSize="12"
-                    DisplayMemberPath="Name"
-                    ItemsSource="{Binding DataTemplates}"
-                    PlaceholderText="Choose templateâ€¦"
-                    SelectedItem="{Binding SelectedDataTemplate, Mode=TwoWay}"
-                    Visibility="{Binding ShowTemplatePicker, Converter={StaticResource BoolToVisibilityConverter}}" />
+                    Foreground="{StaticResource TextTertiaryBrush}"
+                    TextTrimming="CharacterEllipsis"
+                    Visibility="{Binding ShowTemplatePickerInChrome, Converter={StaticResource BoolToVisibilityConverter}}" />
+            </StackPanel>
 
+            <StackPanel
+                Grid.Column="1"
+                Orientation="Horizontal"
+                Spacing="8"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Visibility="{Binding ShowImportExportToolbar, Converter={StaticResource BoolToVisibilityConverter}}">
                 <Button
-                    Grid.Row="0"
-                    Grid.Column="1"
                     Style="{StaticResource OutlinedButtonStyle}"
-                    FontSize="12"
-                    Visibility="{Binding IsEditMode, Converter={StaticResource InvertedBoolToVisibilityConverter}}"
-                    Click="OnToggleEditModeClicked">
-                    <StackPanel Orientation="Horizontal" Spacing="5">
-                        <FontIcon Glyph="&#xE70F;" FontSize="12" />
-                        <TextBlock Text="Edit" FontSize="12" />
+                    Height="40"
+                    Padding="14,0"
+                    Click="OnExportTemplateClicked"
+                    ToolTipService.ToolTip="Export catalog data to Excel">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE898;" FontSize="13" />
+                        <TextBlock Text="Export data" FontSize="13" />
                     </StackPanel>
                 </Button>
 
-                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="8">
-                    <Button
-                        Click="OnSaveGridClicked"
-                        Style="{StaticResource PrimaryButtonStyle}"
-                        Content="Save"
-                        FontSize="12"
-                        Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVisibilityConverter}}" />
-                    <Button
-                        Click="OnCancelEditClicked"
-                        Style="{StaticResource OutlinedButtonStyle}"
-                        Content="Cancel"
-                        FontSize="12"
-                        Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVisibilityConverter}}" />
-                    <TextBlock
+                <Button
+                    Style="{StaticResource OutlinedButtonStyle}"
+                    Height="40"
+                    Padding="14,0"
+                    Click="OnImportExcelClicked"
+                    IsEnabled="{Binding CanImportMasterData}"
+                    ToolTipService.ToolTip="Import catalog data from Excel or CSV (row 1 = column names)">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE896;" FontSize="13" />
+                        <TextBlock Text="Import data" FontSize="13" />
+                    </StackPanel>
+                </Button>
+
+                <Button
+                    Style="{StaticResource DangerOutlinedButtonStyle}"
+                    Height="40"
+                    Padding="14,0"
+                    Click="OnPurgeMasterDataClicked"
+                    Visibility="{Binding CanPurgeMasterDataForTemplate, Converter={StaticResource BoolToVisibilityConverter}}"
+                    ToolTipService.ToolTip="Delete all data rows for this template (admin only). The template columns are kept.">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE74D;" FontSize="13" />
+                        <TextBlock Text="Delete data" FontSize="13" />
+                    </StackPanel>
+                </Button>
+
+            </StackPanel>
+
+            <StackPanel
+                Grid.Column="1"
+                Orientation="Horizontal"
+                Spacing="8"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Center"
+                Visibility="{Binding ShowSpreadsheetEditChrome, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Button
+                    Style="{StaticResource PrimaryButtonStyle}"
+                    Padding="16,8"
+                    MinHeight="40"
+                    Click="OnSaveGridClicked"
+                    Visibility="{Binding ShowSpreadsheetManualSaveButton, Converter={StaticResource BoolToVisibilityConverter}}"
+                    ToolTipService.ToolTip="Save grid data">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE74E;" FontSize="13" />
+                        <TextBlock Text="Save" FontSize="13" FontWeight="SemiBold" />
+                    </StackPanel>
+                </Button>
+
+                <Button
+                    Style="{StaticResource GhostButtonStyle}"
+                    Padding="14,8"
+                    MinHeight="40"
+                    Click="OnCancelEditClicked"
+                    ToolTipService.ToolTip="Discard changes and exit edit mode">
+                    <TextBlock Text="Cancel" FontSize="13" />
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <StackPanel Grid.Row="2" Margin="0,0,0,6" Spacing="6" Visibility="{Binding IsEmbeddedLinkedBrowse, Converter={StaticResource InvertedBoolToVisibilityConverter}}">
+            <Border
+                Padding="14,10"
+                CornerRadius="12"
+                Background="{StaticResource ElevatedCardBackgroundBrush}"
+                BorderBrush="{StaticResource GlassStrokeBrush}"
+                BorderThickness="1"
+                Visibility="{Binding ShowOperationProgress, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <ProgressRing
+                        Width="28"
+                        Height="28"
                         VerticalAlignment="Center"
-                        FontSize="11"
-                        Foreground="{StaticResource TextSecondaryBrush}"
-                        Text="Loading..."
-                        Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibilityConverter}}" />
-                </StackPanel>
+                        IsActive="True" />
+                    <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock
+                            Text="{Binding OperationProgressHeadline}"
+                            FontSize="13"
+                            FontWeight="SemiBold"
+                            Foreground="{StaticResource TextPrimaryBrush}"
+                            TextWrapping="WrapWholeWords" />
+                        <ProgressBar
+                            Height="10"
+                            Minimum="0"
+                            Maximum="100"
+                            Value="{Binding OperationProgressPercent, Mode=OneWay}"
+                            Foreground="{StaticResource AccentPrimaryBrush}" />
+                        <TextBlock
+                            Text="{Binding OperationProgressDetail}"
+                            FontSize="12"
+                            Foreground="{StaticResource TextSecondaryBrush}"
+                            TextWrapping="WrapWholeWords" />
+                    </StackPanel>
+                    <TextBlock
+                        Grid.Column="2"
+                        MinWidth="52"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        FontSize="14"
+                        FontWeight="SemiBold"
+                        Foreground="{StaticResource AccentPrimaryBrush}"
+                        Text="{Binding OperationProgressPercentLabel}" />
+                </Grid>
+            </Border>
+            <!-- Status messages -->
+            <StackPanel Spacing="4">
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    Text="{Binding StatusMessage}"
+                    FontSize="11"
+                    TextWrapping="Wrap"
+                    Visibility="{Binding StatusMessage, Converter={StaticResource StringToVisibilityConverter}}" />
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    FontSize="11"
+                    Text="Select a catalog from the sidebar to view its data. This page is read-only."
+                    Visibility="{Binding ShowMasterDataReadOnlyHint, Converter={StaticResource BoolToVisibilityConverter}}" />
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    FontSize="11"
+                    TextWrapping="WrapWholeWords"
+                    Text="Excel-style setup: type column names in the highlighted header row, fill cells below, or use Import data. Changes save automatically."
+                    Visibility="{Binding ShowCatalogCanvasToolbar, Converter={StaticResource BoolToVisibilityConverter}}" />
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    FontSize="11"
+                    Text="Use Export data and Import data in the toolbar. Click the search icon on a column header to filter that column."
+                    Visibility="{Binding ShowImportExportToolbar, Converter={StaticResource BoolToVisibilityConverter}}" />
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    FontSize="11"
+                    Text="Edit mode: use Add row / Add column below the table, delete rows with ×, remove columns from headers, then Save."
+                    Visibility="{Binding ShowSpreadsheetEditChrome, Converter={StaticResource BoolToVisibilityConverter}}" />
+            </StackPanel>
 
-                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="6">
-                    <Button Style="{StaticResource OutlinedButtonStyle}" Click="OnExportTemplateClicked" FontSize="11">
-                        <StackPanel Orientation="Horizontal" Spacing="5">
-                            <FontIcon Glyph="&#xEDE1;" FontSize="11" />
-                            <TextBlock Text="Export Excel" FontSize="11" />
-                        </StackPanel>
-                    </Button>
-                    <Button Style="{StaticResource OutlinedButtonStyle}" Click="OnImportExcelClicked" FontSize="11">
-                        <StackPanel Orientation="Horizontal" Spacing="5">
-                            <FontIcon Glyph="&#xE8B5;" FontSize="11" />
-                            <TextBlock Text="Import Excel" FontSize="11" />
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
-
-        <!-- Status messages -->
-        <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,6,0,6" Spacing="4">
-            <TextBlock
-                Foreground="{StaticResource TextSecondaryBrush}"
-                Text="{Binding StatusMessage}"
-                FontSize="11"
-                TextWrapping="Wrap"
-                Visibility="{Binding StatusMessage, Converter={StaticResource StringToVisibilityConverter}}" />
-            <TextBlock
-                Foreground="{StaticResource TextSecondaryBrush}"
-                FontSize="11"
-                Text="Create and save a Master Data template under Templates to see columns here."
-                TextWrapping="Wrap"
-                Visibility="{Binding ShowNoTemplateHint, Converter={StaticResource BoolToVisibilityConverter}}" />
+            <StackPanel
+                Spacing="10"
+                Visibility="{Binding ShowNoMasterDataCatalogsInList, Converter={StaticResource BoolToVisibilityConverter}}">
+                <TextBlock
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    FontSize="13"
+                    Text="No master data catalogs yet."
+                    TextWrapping="Wrap" />
+                <TextBlock
+                    Foreground="{StaticResource TextTertiaryBrush}"
+                    FontSize="11"
+                    Text="Create a catalog, name your columns, and add or import rows."
+                    TextWrapping="Wrap" />
+                <Button
+                    Style="{StaticResource PrimaryButtonStyle}"
+                    FontSize="12"
+                    Padding="14,10"
+                    HorizontalAlignment="Left"
+                    Click="OnAddCatalogClicked"
+                    Visibility="{Binding ShowEmptyMasterDataAddButton, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <FontIcon Glyph="&#xE710;" FontSize="12" />
+                        <TextBlock Text="Add master data" FontSize="12" FontWeight="SemiBold" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
             <TextBlock
                 Foreground="{StaticResource TextSecondaryBrush}"
                 FontSize="11"
-                Text="No tenant database is configured. Complete setup with a valid organization and database connection."
+                Text="No tenant database is configured. Complete setup with a valid organisation and database connection."
                 TextWrapping="Wrap"
                 Visibility="{Binding ShowNoDatabaseHint, Converter={StaticResource BoolToVisibilityConverter}}" />
         </StackPanel>
 
-        <!-- Spreadsheet host -->
-        <ContentControl
-            x:Name="SpreadsheetHost"
+        <!-- Spreadsheet, linked-column view, and the Linked data panel -->
+        <Grid
+            x:Name="DataWorkspace"
             Grid.Row="3"
-            Grid.Column="0"
-            Margin="0,6,0,0"
-            HorizontalContentAlignment="Stretch"
-            VerticalContentAlignment="Stretch" />
+            Margin="0,4,0,0"
+            ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="SourceTableColumn" Width="*" />
+                <ColumnDefinition x:Name="LinkedViewColumn" Width="0" />
+                <ColumnDefinition x:Name="ActionResultsColumn" Width="0" />
+            </Grid.ColumnDefinitions>
+            <Grid x:Name="SourceTableHost" Grid.Column="0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <Border
+                    Grid.Row="0"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"
+                    Background="{StaticResource ElevatedCardBackgroundBrush}"
+                    BorderBrush="{StaticResource GlassStrokeBrush}"
+                    BorderThickness="1"
+                    CornerRadius="16"
+                    Padding="0">
+                    <Grid>
+                        <ContentControl
+                            x:Name="SpreadsheetHost"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            VerticalContentAlignment="Stretch" />
+                        <Border
+                            Background="{StaticResource ElevatedCardBackgroundBrush}"
+                            CornerRadius="16"
+                            Padding="16"
+                            IsHitTestVisible="False"
+                            Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <components:LoadingSkeleton Kind="Table" />
+                        </Border>
+                    </Grid>
+                </Border>
+                <StackPanel Grid.Row="1" Margin="0,10,0,0" Spacing="10">
+                    <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Visibility="{Binding ShowCatalogCanvasChrome, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Button
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            Padding="16,8"
+                            Command="{Binding AddRowCommand}"
+                            Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                <TextBlock Text="Add row" FontSize="13" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <StackPanel
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Visibility="{Binding ShowSpreadsheetEditChrome, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Button
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            Padding="16,8"
+                            Command="{Binding AddRowCommand}"
+                            Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                <TextBlock Text="Add row" FontSize="13" />
+                            </StackPanel>
+                        </Button>
+                        <Button
+                            Style="{StaticResource OutlinedButtonStyle}"
+                            Padding="16,8"
+                            Click="OnShowAddColumnPanelClick"
+                            Visibility="{Binding IsEditMode, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                <TextBlock Text="Add column" FontSize="13" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                    <StackPanel
+                        Grid.Column="1"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Right"
+                        VerticalAlignment="Center"
+                        Spacing="8">
+                        <Button
+                            x:Name="MasterDataPrevPageButton"
+                            Content="Previous"
+                            IsEnabled="False"
+                            Style="{StaticResource OutlinedButtonStyle}"
+                            Click="OnMasterDataPrevPageClick" />
+                        <TextBlock
+                            x:Name="MasterDataPageStatusText"
+                            VerticalAlignment="Center"
+                            Foreground="{StaticResource TextSecondaryBrush}"
+                            FontSize="12"
+                            Text="No rows" />
+                        <Button
+                            x:Name="MasterDataNextPageButton"
+                            Content="Next"
+                            IsEnabled="False"
+                            Style="{StaticResource OutlinedButtonStyle}"
+                            Click="OnMasterDataNextPageClick" />
+                    </StackPanel>
+                    </Grid>
 
-        <!-- Action overlay -->
-        <Rectangle
-            x:Name="ActionResultsOverlay"
-            Grid.Column="0"
-            Grid.RowSpan="5"
-            Fill="Black"
-            Opacity="0.3"
-            Visibility="Collapsed"
-            Tapped="OnActionOverlayTapped" />
+                    <Border
+                        x:Name="AddColumnPanel"
+                        Padding="12,10"
+                        CornerRadius="12"
+                        Background="{StaticResource ElevatedCardBackgroundBrush}"
+                        BorderBrush="{StaticResource GlassStrokeBrush}"
+                        BorderThickness="1"
+                        Visibility="{Binding IsAddColumnPanelVisible, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Grid ColumnSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" MaxWidth="280" />
+                                <ColumnDefinition Width="200" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox
+                                x:Name="NewColumnNameBox"
+                                Style="{StaticResource StandardTextBoxStyle}"
+                                PlaceholderText="New column name"
+                                IsEnabled="{Binding CanManageColumns}"
+                                KeyDown="OnNewColumnNameKeyDown" />
+                            <ComboBox
+                                x:Name="InsertAfterColumnCombo"
+                                Grid.Column="1"
+                                VerticalAlignment="Stretch"
+                                FontSize="12"
+                                DisplayMemberPath="Label"
+                                IsEnabled="{Binding CanManageColumns}"
+                                PlaceholderText="Insert position" />
+                            <Button
+                                Grid.Column="2"
+                                Style="{StaticResource PrimaryButtonStyle}"
+                                Padding="16,8"
+                                IsEnabled="{Binding CanManageColumns}"
+                                Click="OnAddColumnClick"
+                                ToolTipService.ToolTip="Add column">
+                                <TextBlock Text="Add column" FontSize="12" />
+                            </Button>
+                            <Button
+                                Grid.Column="3"
+                                Style="{StaticResource GhostButtonStyle}"
+                                Padding="14,8"
+                                Click="OnHideAddColumnPanelClick"
+                                Content="Cancel" />
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Grid>
 
-        <!-- Action results slide panel -->
-        <Border
-            x:Name="ActionResultsPanel"
-            Grid.Column="1"
-            Grid.RowSpan="5"
-            Width="320"
-            Padding="14"
-            Visibility="Collapsed"
-            CornerRadius="4"
-            Background="{StaticResource ElevatedCardBackgroundBrush}"
-            BorderBrush="{StaticResource BorderDefaultBrush}"
-            BorderThickness="1">
-            <Border.RenderTransform>
-                <TranslateTransform x:Name="ActionResultsTransform" X="320" />
-            </Border.RenderTransform>
+            <Border
+                x:Name="LinkedViewPanel"
+                Grid.Column="1"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                Padding="14"
+                Visibility="Collapsed"
+                CornerRadius="16"
+                Background="{StaticResource ElevatedCardBackgroundBrush}"
+                BorderBrush="{StaticResource AccentPrimaryBrush}"
+                BorderThickness="1">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock
+                            x:Name="LinkedViewTitleText"
+                            FontSize="14"
+                            FontWeight="SemiBold"
+                            TextTrimming="CharacterEllipsis"
+                            VerticalAlignment="Center" />
+                        <Button
+                            Grid.Column="1"
+                            Style="{StaticResource GhostButtonStyle}"
+                            Content="✕"
+                            FontSize="12"
+                            ToolTipService.ToolTip="Hide linked table"
+                            Click="OnCloseLinkedViewClick" />
+                    </Grid>
+                    <TextBlock
+                        x:Name="LinkedViewSubtitleText"
+                        Grid.Row="1"
+                        Margin="0,4,0,10"
+                        FontSize="11"
+                        Foreground="{StaticResource TextSecondaryBrush}"
+                        TextWrapping="WrapWholeWords" />
+                    <Border
+                        Grid.Row="2"
+                        CornerRadius="12"
+                        Background="{StaticResource CardBackgroundBrush}"
+                        BorderBrush="{StaticResource BorderDefaultBrush}"
+                        BorderThickness="1">
+                        <ScrollViewer
+                            x:Name="LinkedViewScroll"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            HorizontalScrollMode="Auto"
+                            HorizontalScrollBarVisibility="Auto"
+                            VerticalScrollMode="Auto"
+                            VerticalScrollBarVisibility="Auto" />
+                    </Border>
+                </Grid>
+            </Border>
+
+            <Border
+                x:Name="ActionResultsPanel"
+                Grid.Column="2"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                Padding="14"
+                Opacity="0"
+                Visibility="Collapsed"
+                CornerRadius="16"
+                Background="{StaticResource ElevatedCardBackgroundBrush}"
+                BorderBrush="{StaticResource GlassStrokeBrush}"
+                BorderThickness="1">
+                <Border.RenderTransform>
+                    <TranslateTransform x:Name="ActionResultsTransform" X="48" />
+                </Border.RenderTransform>
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -176,13 +679,14 @@
                     x:Name="ActionTitleText"
                     Grid.Row="0"
                     Grid.Column="0"
+                    Text="Linked data"
                     FontSize="14"
                     FontWeight="SemiBold" />
                 <Button
                     Grid.Row="0"
                     Grid.Column="1"
                     Style="{StaticResource GhostButtonStyle}"
-                    Content="âœ•"
+                    Content="✕"
                     FontSize="12"
                     Click="OnCloseActionPanelClick" />
 
@@ -192,39 +696,71 @@
                     Grid.ColumnSpan="2"
                     Margin="0,4,0,10"
                     FontSize="11"
-                    Foreground="{StaticResource TextSecondaryBrush}" />
+                    Foreground="{StaticResource TextSecondaryBrush}"
+                    TextWrapping="WrapWholeWords"
+                    MaxWidth="420" />
 
-                <ListView x:Name="ActionRowsListView" Grid.Row="2">
-                    <ListView.ItemTemplate>
-                        <DataTemplate>
-                            <Border
-                                Margin="0,0,0,6"
-                                Padding="10"
-                                Background="{StaticResource CardBackgroundBrush}"
-                                BorderBrush="{StaticResource BorderDefaultBrush}"
-                                BorderThickness="1"
-                                CornerRadius="8" Translation="0,0,32">
-                            <Border.Shadow><ThemeShadow/></Border.Shadow>
-                            <StackPanel Spacing="3">
-                                    <TextBlock
-                                        Text="{Binding Title}"
-                                        FontSize="12"
-                                        FontWeight="SemiBold"
-                                        TextWrapping="WrapWholeWords" />
-                                    <ItemsControl ItemsSource="{Binding Lines}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <TextBlock Text="{Binding}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="WrapWholeWords" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </StackPanel>
-                            </Border>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
+                <TabView
+                    x:Name="LinkedDataTabView"
+                    Grid.Row="2"
+                    CanDragTabs="False"
+                    CanReorderTabs="False"
+                    IsAddTabButtonVisible="False" />
             </Grid>
-        </Border>
+            </Border>
+
+            <Canvas
+                x:Name="LinkConnectorCanvas"
+                Grid.Column="0"
+                Grid.ColumnSpan="2"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Stretch"
+                IsHitTestVisible="False"
+                Visibility="Collapsed">
+                <Path
+                    x:Name="LinkConnectorGlow"
+                    Stroke="{StaticResource AccentPrimaryBrush}"
+                    StrokeThickness="7"
+                    Opacity="0.28"
+                    StrokeStartLineCap="Round"
+                    StrokeEndLineCap="Round" />
+                <Path
+                    x:Name="LinkConnectorPath"
+                    Stroke="{StaticResource AccentPrimaryBrush}"
+                    StrokeThickness="2"
+                    StrokeStartLineCap="Round"
+                    StrokeEndLineCap="Round" />
+                <Ellipse
+                    x:Name="LinkSourceHalo"
+                    Width="16"
+                    Height="16"
+                    Visibility="Collapsed"
+                    Stroke="{StaticResource AccentPrimaryBrush}"
+                    StrokeThickness="1.5"
+                    Fill="Transparent" />
+                <Ellipse
+                    x:Name="LinkSourceNode"
+                    Width="8"
+                    Height="8"
+                    Visibility="Collapsed"
+                    Fill="{StaticResource AccentPrimaryBrush}" />
+                <Ellipse
+                    x:Name="LinkTargetHalo"
+                    Width="16"
+                    Height="16"
+                    Visibility="Collapsed"
+                    Stroke="{StaticResource AccentPrimaryBrush}"
+                    StrokeThickness="1.5"
+                    Fill="Transparent" />
+                <Ellipse
+                    x:Name="LinkTargetNode"
+                    Width="8"
+                    Height="8"
+                    Visibility="Collapsed"
+                    Fill="{StaticResource AccentPrimaryBrush}" />
+            </Canvas>
+        </Grid>
+        </Grid>
     </Grid>
 </Page>
 
