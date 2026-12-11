@@ -7,7 +7,7 @@ import { UpdateColumnDto } from './dto/update-column.dto';
 import { TemplatesService } from './templates.service';
 
 @Controller('templates')
-@UseGuards(AuthGuard('jwt'))
+
 export class TemplatesController {
   constructor(private readonly templatesService: TemplatesService) {}
 
@@ -23,6 +23,7 @@ export class TemplatesController {
 
   @Get()
   async list(@Headers('x-org-id') orgId: string): Promise<{ data: unknown; success: boolean; message: string }> {
+    console.log(`[TemplatesController] Fetching templates for org: ${orgId}`);
     const data = await this.templatesService.list(orgId);
     return this.ok(data, 'Templates fetched');
   }

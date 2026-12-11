@@ -3,7 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 
-export type AccessJwtPayload = { sub: string; email: string };
+export type AccessJwtPayload = {
+  sub: string;
+  email: string;
+  orgCode?: string;
+  purpose?: string;
+};
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
@@ -16,6 +21,13 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   }
 
   validate(payload: AccessJwtPayload) {
-    return { userId: payload.sub, email: payload.email };
+    const orgCode =
+      typeof payload.orgCode === 'string' ? payload.orgCode.trim() : undefined;
+    return {
+      userId: payload.sub,
+      email: payload.email,
+      orgCode,
+      purpose: payload.purpose,
+    };
   }
 }

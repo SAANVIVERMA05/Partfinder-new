@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text;
+using PartFinder.Helpers;
 
 namespace PartFinder.Services;
 
@@ -24,6 +25,11 @@ public sealed class BackendApiClient
         MaxDepth = 32, // Security: prevent deeply nested JSON attacks
     };
 
+    private static readonly JsonSerializerOptions WriteJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     private readonly AdminSessionStore _session;
     private readonly ILocalSetupContext _setup;
 
@@ -35,13 +41,13 @@ public sealed class BackendApiClient
 
     public async Task<(bool Ok, string? Error, DashboardStatsDto? Data)> GetDashboardStatsAsync(CancellationToken ct = default)
     {
-        var result = await GetAsync<Envelope<DashboardStatsDto>>("/dashboard/stats", ct).ConfigureAwait(true);
+        var result = await GetAsync<Envelope<DashboardStatsDto>>("/dashboard/stats", ct).ConfigureAwait(false);
         return result.Ok ? (true, null, result.Data?.Data) : (false, result.Error, null);
     }
 
     public async Task<(bool Ok, string? Error, IReadOnlyList<DashboardTrendPointDto> Data)> GetDashboardTrendAsync(CancellationToken ct = default)
     {
-        var result = await GetAsync<Envelope<List<DashboardTrendPointDto>>>("/dashboard/trend", ct).ConfigureAwait(true);
+        var result = await GetAsync<Envelope<List<DashboardTrendPointDto>>>("/dashboard/trend", ct).ConfigureAwait(false);
         return result.Ok
             ? (true, null, (IReadOnlyList<DashboardTrendPointDto>)(result.Data?.Data ?? []))
             : (false, result.Error, Array.Empty<DashboardTrendPointDto>());
@@ -56,15 +62,18 @@ public sealed class BackendApiClient
         _session.Load();
         _setup.Refresh();
         var orgId = _setup.OrgCode?.Trim();
-        var token = _session.AccessToken?.Trim();
-        if (string.IsNullOrWhiteSpace(orgId) || string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(orgId))
         {
-            return (false, "Missing session or organization context.", null);
+            return (false, "Missing organisation context. Please complete setup.", null);
         }
 
         var baseUrl = LicenseApiClient.GetBaseUrl().TrimEnd('/');
+        var token = _session.AccessToken?.Trim();
         using var req = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/templates/{templateId}/import");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
         req.Headers.Add("X-Org-Id", orgId);
 
         var multipart = new MultipartFormDataContent();
@@ -144,9 +153,68 @@ public sealed class BackendApiClient
         SaveWorksheetRelationRequest request,
         CancellationToken ct = default)
     {
-        var result = await SendJsonAsync<SaveWorksheetRelationRequest, Envelope<WorksheetRelationDto>>(HttpMethod.Patch, $"/relations/{relationId}", request, ct)
+        if (string.IsNullOrWhiteSpace(relationId))
+        {
+            return (false, "Relation id is missing. Save again or reload the page.", null);
+        }
+
+        var patchBody = new UpdateWorksheetRelationRequest
+        {
+            Name = request.Name,
+            TriggerColumn = request.TriggerColumn,
+            MenuLabel = request.MenuLabel,
+            MatchKeys = request.MatchKeys,
+            DisplayColumns = request.DisplayColumns,
+        };
+
+        var result = await SendJsonAsync<UpdateWorksheetRelationRequest, Envelope<WorksheetRelationDto>>(
+                HttpMethod.Patch,
+                $"/relations/{Uri.EscapeDataString(relationId.Trim())}",
+                patchBody,
+                ct)
             .ConfigureAwait(true);
         return result.Ok ? (true, null, result.Data?.Data) : (false, result.Error, null);
+    }
+
+    public async Task<(bool Ok, string? Error)> DeleteRelationAsync(
+        string relationId,
+        CancellationToken ct = default)
+    {
+        _session.Load();
+        _setup.Refresh();
+        var orgId = _setup.OrgCode?.Trim();
+        var token = _session.AccessToken?.Trim();
+        if (string.IsNullOrWhiteSpace(orgId))
+            return (false, "Missing organisation context. Please complete setup.");
+
+        if (!IsValidOrgCode(orgId))
+            return (false, "Invalid organisation context.");
+
+        var baseUrl = LicenseApiClient.GetBaseUrl().TrimEnd('/');
+        using var req = new HttpRequestMessage(HttpMethod.Delete, $"{baseUrl}/api/relations/{relationId}");
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+        req.Headers.Add("X-Org-Id", orgId);
+
+        HttpResponseMessage resp;
+        try
+        {
+            resp = await Http.SendAsync(req, ct).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(true);
+            return (false, string.IsNullOrWhiteSpace(text) ? "Delete failed." : text);
+        }
+
+        return (true, null);
     }
 
     private async Task<(bool Ok, string? Error, T? Data)> GetAsync<T>(string path, CancellationToken ct)
@@ -156,20 +224,23 @@ public sealed class BackendApiClient
         var orgId = _setup.OrgCode?.Trim();
         var token = _session.AccessToken?.Trim();
 
-        if (string.IsNullOrWhiteSpace(orgId) || string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(orgId))
         {
-            return (false, "Missing session or organization context.", default);
+            return (false, "Missing organisation context. Please complete setup.", default);
         }
 
         // Security: validate orgId to prevent header injection (only alphanum + hyphen/underscore)
         if (!IsValidOrgCode(orgId))
         {
-            return (false, "Invalid organization context.", default);
+            return (false, "Invalid organisation context.", default);
         }
 
         var baseUrl = LicenseApiClient.GetBaseUrl().TrimEnd('/');
         using var req = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api{path}");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
         req.Headers.Add("X-Org-Id", orgId);
 
         HttpResponseMessage resp;
@@ -185,7 +256,7 @@ public sealed class BackendApiClient
         var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(true);
         if (!resp.IsSuccessStatusCode)
         {
-            return (false, string.IsNullOrWhiteSpace(text) ? "Request failed." : text, default);
+            return (false, ApiErrorFormatter.ToUserMessage(text), default);
         }
 
         try
@@ -210,22 +281,25 @@ public sealed class BackendApiClient
         var orgId = _setup.OrgCode?.Trim();
         var token = _session.AccessToken?.Trim();
 
-        if (string.IsNullOrWhiteSpace(orgId) || string.IsNullOrWhiteSpace(token))
+        if (string.IsNullOrWhiteSpace(orgId))
         {
-            return (false, "Missing session or organization context.", default);
+            return (false, "Missing organisation context. Please complete setup.", default);
         }
 
         // Security: validate orgId to prevent header injection
         if (!IsValidOrgCode(orgId))
         {
-            return (false, "Invalid organization context.", default);
+            return (false, "Invalid organisation context.", default);
         }
 
         var baseUrl = LicenseApiClient.GetBaseUrl().TrimEnd('/');
         using var req = new HttpRequestMessage(method, $"{baseUrl}/api{path}");
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (!string.IsNullOrWhiteSpace(token))
+        {
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
         req.Headers.Add("X-Org-Id", orgId);
-        req.Content = new StringContent(JsonSerializer.Serialize(requestBody), Encoding.UTF8, "application/json");
+        req.Content = new StringContent(JsonSerializer.Serialize(requestBody, WriteJson), Encoding.UTF8, "application/json");
 
         HttpResponseMessage resp;
         try
@@ -240,7 +314,7 @@ public sealed class BackendApiClient
         var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(true);
         if (!resp.IsSuccessStatusCode)
         {
-            return (false, string.IsNullOrWhiteSpace(text) ? "Request failed." : text, default);
+            return (false, ApiErrorFormatter.ToUserMessage(text), default);
         }
 
         try
@@ -312,25 +386,67 @@ public sealed class EnrichedRowDto
 public sealed class EnrichedRelationDto
 {
     public bool Matched { get; set; }
+    public int MatchCount { get; set; }
     public string MenuLabel { get; set; } = string.Empty;
     public Dictionary<string, string> DisplayValues { get; set; } = [];
+    public List<EnrichedRelationMatchDto> Matches { get; set; } = [];
+}
+
+public sealed class EnrichedRelationMatchDto
+{
+    public string RowId { get; set; } = string.Empty;
+    public Dictionary<string, string> DisplayValues { get; set; } = [];
+}
+
+public sealed class RelationMatchPairDto
+{
+    public string SourceColumn { get; set; } = string.Empty;
+    public string TargetColumn { get; set; } = string.Empty;
 }
 
 public sealed class SaveWorksheetRelationRequest
 {
     public string PrimaryTemplateId { get; set; } = string.Empty;
     public string LookupTemplateId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TriggerColumn { get; set; } = string.Empty;
     public string MenuLabel { get; set; } = string.Empty;
-    public List<string> MatchKeys { get; set; } = [];
+    public List<RelationMatchPairDto> MatchKeys { get; set; } = [];
+    public List<string> DisplayColumns { get; set; } = [];
+}
+
+/// <summary>Patch body for <c>PATCH /relations/:id</c> (template ids are immutable).</summary>
+public sealed class UpdateWorksheetRelationRequest
+{
+    public string Name { get; set; } = string.Empty;
+    public string TriggerColumn { get; set; } = string.Empty;
+    public string MenuLabel { get; set; } = string.Empty;
+    public List<RelationMatchPairDto> MatchKeys { get; set; } = [];
     public List<string> DisplayColumns { get; set; } = [];
 }
 
 public sealed class WorksheetRelationDto
 {
     public string Id { get; set; } = string.Empty;
+
+    /// <summary>Legacy API responses used Mongo <c>_id</c> instead of <c>id</c>.</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("_id")]
+    public string? LegacyMongoId
+    {
+        get => string.IsNullOrWhiteSpace(Id) ? null : Id;
+        set
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                Id = value;
+            }
+        }
+    }
     public string PrimaryTemplateId { get; set; } = string.Empty;
     public string LookupTemplateId { get; set; } = string.Empty;
+    public string Name { get; set; } = string.Empty;
+    public string TriggerColumn { get; set; } = string.Empty;
     public string MenuLabel { get; set; } = string.Empty;
-    public List<string> MatchKeys { get; set; } = [];
+    public List<RelationMatchPairDto> MatchKeys { get; set; } = [];
     public List<string> DisplayColumns { get; set; } = [];
 }

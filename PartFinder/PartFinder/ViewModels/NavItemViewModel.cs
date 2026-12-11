@@ -1,5 +1,4 @@
 using CommunityToolkit.Mvvm.ComponentModel;
-using Microsoft.UI.Xaml;
 using PartFinder.Services;
 
 namespace PartFinder.ViewModels;
@@ -14,19 +13,11 @@ public sealed partial class NavItemViewModel : ObservableObject
 
     public bool IsEnabled { get; init; } = true;
 
-    /// <summary>False when the shell sidebar is collapsed (icon-only rail).</summary>
+    /// <summary>Optional extended tooltip; falls back to <see cref="Label"/> in the shell.</summary>
+    public string? Tooltip { get; init; }
+
+    public string ToolTipDisplay => string.IsNullOrWhiteSpace(Tooltip) ? Label : Tooltip!;
+
     [ObservableProperty]
-    private bool showNavLabel = true;
-
-    public HorizontalAlignment NavRowAlignment =>
-        ShowNavLabel ? HorizontalAlignment.Stretch : HorizontalAlignment.Center;
-
-    public Thickness NavRowPadding =>
-        ShowNavLabel ? new Thickness(8, 6, 8, 6) : new Thickness(2, 4, 2, 4);
-
-    partial void OnShowNavLabelChanged(bool value)
-    {
-        OnPropertyChanged(nameof(NavRowAlignment));
-        OnPropertyChanged(nameof(NavRowPadding));
-    }
+    private bool isSelected;
 }

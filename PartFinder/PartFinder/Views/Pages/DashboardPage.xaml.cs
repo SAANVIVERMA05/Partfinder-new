@@ -20,41 +20,87 @@ public sealed partial class DashboardPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
-        // Staggered entrance animations
-        PlayEntrance(HeaderGrid,    HeaderSlide,  delay: 0);
-        PlayEntrance(KpiRow,        KpiSlide,     delay: 80);
-        PlayEntrance(Row1,          Row1Slide,    delay: 160);
-        PlayEntrance(Row2,          Row2Slide,    delay: 240);
-        PlayEntrance(Row3,          Row3Slide,    delay: 320);
-
-        // Pulse the online dot forever
-        StartPulseDot();
-
-        // Load data
-        if (_viewModel.LazyLoadTrendCommand.CanExecute(null))
+        try
         {
-            await _viewModel.LazyLoadTrendCommand.ExecuteAsync(null);
+            EnsureDashboardVisible();
+
+            PlayEntrance(HeaderGrid, HeaderSlide, delay: 0);
+            PlayEntrance(FavouritesRow, FavouritesSlide, delay: 40);
+
+            StartPulseDot();
+
+            await _viewModel.PrepareForPageDisplayAsync().ConfigureAwait(true);
         }
-
-        // Animate banner in if low stock
-        if (_viewModel.HasLowStock)
-            AnimateBannerIn();
-
-        // Watch for HasLowStock changes after data loads
-        _viewModel.PropertyChanged += (_, args) =>
+        catch (Exception ex)
         {
-            if (args.PropertyName == nameof(DashboardViewModel.HasLowStock) && _viewModel.HasLowStock)
-                AnimateBannerIn();
-        };
+            System.Diagnostics.Debug.WriteLine($"[DashboardPage] OnLoaded failed: {ex}");
+            EnsureDashboardVisible();
+        }
     }
 
-    // ── Entrance slide-fade ───────────────────────────────────────────────────
+    private void OnFavouriteOpenClick(object sender, RoutedEventArgs e)
+    {
+        if (!TryGetFavouriteFromSender(sender, out var item))
+        {
+            return;
+        }
+
+        _viewModel.OpenFavouriteCommand.Execute(item);
+    }
+
+    private async void OnFavouriteRemoveClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn)
+        {
+            btn.IsEnabled = false;
+        }
+
+        if (!TryGetFavouriteFromSender(sender, out var item))
+        {
+            if (sender is Button b)
+            {
+                b.IsEnabled = true;
+            }
+
+            return;
+        }
+        if (item is null)
+        {
+            return;
+        }
+
+        await _viewModel.RemoveFavouriteAsync(item).ConfigureAwait(true);
+
+        if (sender is Button btnDone)
+        {
+            btnDone.IsEnabled = true;
+        }
+    }
+
+    private bool TryGetFavouriteFromSender(object sender, out DashboardFavouriteItem? item)
+    {
+        item = null;
+        if (sender is not FrameworkElement fe || fe.Tag is not string templateId)
+        {
+            return false;
+        }
+
+        item = _viewModel.FavouriteItems.FirstOrDefault(f => f.TemplateId == templateId);
+        return item is not null;
+    }
+
+    private void EnsureDashboardVisible()
+    {
+        HeaderGrid.Opacity = 1;
+        FavouritesRow.Opacity = 1;
+    }
+
     private static void PlayEntrance(UIElement element, Microsoft.UI.Xaml.Media.TranslateTransform slide, int delay)
     {
         var fadeIn = new DoubleAnimation
         {
             From = 0, To = 1,
-            Duration = TimeSpan.FromMilliseconds(400),
+            Duration = TimeSpan.FromMilliseconds(520),
             BeginTime = TimeSpan.FromMilliseconds(delay),
             EasingFunction = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 4 },
         };
@@ -63,8 +109,8 @@ public sealed partial class DashboardPage : Page
 
         var slideUp = new DoubleAnimation
         {
-            From = 14, To = 0,
-            Duration = TimeSpan.FromMilliseconds(400),
+            From = 18, To = 0,
+            Duration = TimeSpan.FromMilliseconds(520),
             BeginTime = TimeSpan.FromMilliseconds(delay),
             EasingFunction = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 4 },
         };
@@ -77,13 +123,11 @@ public sealed partial class DashboardPage : Page
         sb.Begin();
     }
 
-    // ── Pulsing online dot ────────────────────────────────────────────────────
     private void StartPulseDot()
     {
-        // Scale pulse ring out and fade
-        var scaleX = new DoubleAnimation { From = 0.4, To = 1.8, Duration = TimeSpan.FromSeconds(1.6) };
-        var scaleY = new DoubleAnimation { From = 0.4, To = 1.8, Duration = TimeSpan.FromSeconds(1.6) };
-        var fade   = new DoubleAnimation { From = 0.7, To = 0,   Duration = TimeSpan.FromSeconds(1.6) };
+        var scaleX = new DoubleAnimation { From = 0.4, To = 1.8, Duration = TimeSpan.FromSeconds(2.1) };
+        var scaleY = new DoubleAnimation { From = 0.4, To = 1.8, Duration = TimeSpan.FromSeconds(2.1) };
+        var fade   = new DoubleAnimation { From = 0.7, To = 0,   Duration = TimeSpan.FromSeconds(2.1) };
 
         Storyboard.SetTarget(scaleX, PulseRing);
         Storyboard.SetTarget(scaleY, PulseRing);
@@ -101,53 +145,6 @@ public sealed partial class DashboardPage : Page
         sb.Children.Add(scaleX);
         sb.Children.Add(scaleY);
         sb.Children.Add(fade);
-        sb.Begin();
-    }
-
-    // ── Banner slide-in ───────────────────────────────────────────────────────
-    private void AnimateBannerIn()
-    {
-        var fadeIn = new DoubleAnimation
-        {
-            From = 0, To = 1,
-            Duration = TimeSpan.FromMilliseconds(500),
-            EasingFunction = new ExponentialEase { EasingMode = EasingMode.EaseOut, Exponent = 3 },
-        };
-        Storyboard.SetTarget(fadeIn, LowStockBanner);
-        Storyboard.SetTargetProperty(fadeIn, "Opacity");
-
-        // Pulsing border glow on banner
-        var borderPulse = new ColorAnimation
-        {
-            From = Windows.UI.Color.FromArgb(40, 255, 183, 129),
-            To   = Windows.UI.Color.FromArgb(120, 255, 183, 129),
-            Duration = TimeSpan.FromSeconds(1.2),
-            AutoReverse = true,
-            RepeatBehavior = RepeatBehavior.Forever,
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
-        };
-        Storyboard.SetTarget(borderPulse, BannerBorderBrush);
-        Storyboard.SetTargetProperty(borderPulse, "Color");
-
-        // Icon bounce
-        var iconBounce = new DoubleAnimationUsingKeyFrames
-        {
-            RepeatBehavior = RepeatBehavior.Forever,
-        };
-        iconBounce.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.Zero),          Value = 0 });
-        iconBounce.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.4)), Value = -4,
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseOut } });
-        iconBounce.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromSeconds(0.8)), Value = 0,
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseIn } });
-        iconBounce.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromSeconds(2.5)), Value = 0 });
-        Storyboard.SetTarget(iconBounce, BannerIcon);
-        BannerIcon.RenderTransform = new Microsoft.UI.Xaml.Media.TranslateTransform();
-        Storyboard.SetTargetProperty(iconBounce, "(UIElement.RenderTransform).(TranslateTransform.Y)");
-
-        var sb = new Storyboard();
-        sb.Children.Add(fadeIn);
-        sb.Children.Add(borderPulse);
-        sb.Children.Add(iconBounce);
         sb.Begin();
     }
 }

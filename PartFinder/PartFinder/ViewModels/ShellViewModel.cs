@@ -17,9 +17,12 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
     private readonly ICurrentUserAccessService _access;
     private readonly AdminSessionStore _adminSession;
     private readonly LocalProfileStore _profile;
+    private readonly MongoAlertsService _alertsService;
+    private readonly IThemeService _themeService;
+    private readonly DashboardViewModel _dashboard;
 
     private bool _suppressNavigation;
-    private AppPage _lastSelectedPage = AppPage.Templates;
+    private AppPage _lastSelectedPage = AppPage.Dashboard;
 
     public ShellViewModel(
         INavigationService navigationService,
@@ -28,7 +31,10 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
         IAppStateStore appState,
         ICurrentUserAccessService access,
         AdminSessionStore adminSession,
-        LocalProfileStore profile)
+        LocalProfileStore profile,
+        MongoAlertsService alertsService,
+        IThemeService themeService,
+        DashboardViewModel dashboard)
     {
         _navigationService = navigationService;
         _setupContext = setupContext;
@@ -37,9 +43,22 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
         _access = access;
         _adminSession = adminSession;
         _profile = profile;
+        _alertsService = alertsService;
+        _themeService = themeService;
+        _dashboard = dashboard;
+        _themeService.ThemeChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(ThemeToggleGlyph));
+            OnPropertyChanged(nameof(ThemeToggleTooltip));
+        };
         _profile.ProfileChanged += OnProfileChanged;
         NavigationItems = new ObservableCollection<NavItemViewModel>();
     }
+
+    public string ThemeToggleGlyph => _themeService.IsDark ? "\uE706" : "\uE708";
+
+    public string ThemeToggleTooltip =>
+        _themeService.IsDark ? "Switch to light theme" : "Switch to dark theme";
 
     public ObservableCollection<NavItemViewModel> NavigationItems { get; }
 
@@ -59,10 +78,20 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 return;
             }
 
+            foreach (var item in NavigationItems)
+            {
+                item.IsSelected = ReferenceEquals(item, value);
+            }
+
             _lastSelectedPage = value.Page;
             if (!_suppressNavigation)
             {
+                System.Diagnostics.Debug.WriteLine($"[ShellViewModel] Navigating to {value.Page}");
                 _navigationService.Navigate(value.Page);
+            }
+            else
+            {
+                System.Diagnostics.Debug.WriteLine($"[ShellViewModel] Navigation to {value.Page} suppressed by flag.");
             }
         }
     }
@@ -78,8 +107,17 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
     public string CurrentTenant
     {
         get => _currentTenant;
-        set => SetProperty(ref _currentTenant, value);
+        set
+        {
+            if (SetProperty(ref _currentTenant, value))
+            {
+                OnPropertyChanged(nameof(CurrentTenantDisplay));
+            }
+        }
     }
+
+    public string CurrentTenantDisplay =>
+        string.IsNullOrWhiteSpace(_currentTenant) ? string.Empty : $"Org - {_currentTenant}";
 
     private string _currentUserName = string.Empty;
     public string CurrentUserName
@@ -134,78 +172,188 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
 
     public bool HasUserAvatar => CurrentUserAvatarSource is not null;
 
-    private bool _isSidebarCollapsed;
-    public bool IsSidebarCollapsed
+    private bool _hasUnreadAlerts;
+    public bool HasUnreadAlerts
     {
-        get => _isSidebarCollapsed;
-        set
+        get => _hasUnreadAlerts;
+        set => SetProperty(ref _hasUnreadAlerts, value);
+    }
+
+    private int _unreadNotificationCount;
+    public int UnreadNotificationCount
+    {
+        get => _unreadNotificationCount;
+        private set
         {
-            if (SetProperty(ref _isSidebarCollapsed, value))
-            {
-                OnPropertyChanged(nameof(SidebarToggleGlyph));
-            }
+            if (!SetProperty(ref _unreadNotificationCount, value))
+                return;
+
+            HasUnreadAlerts = value > 0;
+            OnPropertyChanged(nameof(UnreadNotificationBadgeText));
         }
     }
 
-    /// <summary>Chevron left when expanded (collapse); chevron right when collapsed (expand).</summary>
-    public string SidebarToggleGlyph => IsSidebarCollapsed ? "\uE76B" : "\uE76C";
+    public string UnreadNotificationBadgeText =>
+        UnreadNotificationCount > 99 ? "99+" : UnreadNotificationCount.ToString();
 
-    [RelayCommand]
-    private void ToggleSidebar()
+    public async Task RefreshAlertBadgeAsync()
     {
-        IsSidebarCollapsed = !IsSidebarCollapsed;
-        SyncNavItemLabelsWithSidebar();
+        try
+        {
+            UnreadNotificationCount = await _alertsService.GetUnreadCountAsync().ConfigureAwait(true);
+        }
+        catch
+        {
+            UnreadNotificationCount = 0;
+        }
     }
 
-    private void SyncNavItemLabelsWithSidebar()
+    public async Task MarkNotificationsSeenAsync()
     {
-        foreach (var item in NavigationItems)
+        try
         {
-            item.ShowNavLabel = !IsSidebarCollapsed;
+            await _alertsService.MarkAllActiveAsReadAsync().ConfigureAwait(true);
         }
+        catch
+        {
+            // ignore — badge refresh still reflects DB state
+        }
+
+        await RefreshAlertBadgeAsync().ConfigureAwait(true);
     }
 
     public async Task InitializeAsync()
     {
+        _lastSelectedPage = AppPage.Dashboard;
         _setupContext.Refresh();
         _adminSession.Load();
         _profile.Load();
+
+        // Set CurrentTenant: always show org code in top-left sidebar
         if (!string.IsNullOrWhiteSpace(_setupContext.OrgCode))
         {
-            _appState.CurrentTenant = $"Org {_setupContext.OrgCode}";
+            _appState.CurrentTenant = _setupContext.OrgCode!;
         }
 
         CurrentTenant = _appState.CurrentTenant;
         CurrentUserName = ResolveDisplayUser();
         CurrentUserDepartment = _profile.Department ?? string.Empty;
+
+        // If OrgDisplayName was not set by MainWindow (e.g. after logout+restart),
+        // fall back to OrgCode so sidebar and settings always show something meaningful.
+        if (string.IsNullOrWhiteSpace(_appState.OrgDisplayName) &&
+            !string.IsNullOrWhiteSpace(_setupContext.OrgCode))
+        {
+            _appState.OrgDisplayName = _setupContext.OrgCode!;
+        }
+
         CurrentOrgName = _appState.OrgDisplayName;
         CurrentOrgPlan = _appState.OrgPlan;
-        await LoadAvatarAsync(_profile.AvatarPath).ConfigureAwait(true);
 
-        await _access.RefreshAsync().ConfigureAwait(true);
-        var hasMaster = await HasMasterDataTemplateAsync().ConfigureAwait(true);
+        var avatarTask = LoadAvatarAsync(_profile.AvatarPath);
+        var alertsTask = RefreshAlertBadgeAsync();
+        var accessTask = _access.RefreshAsync();
+        var masterTask = HasMasterDataTemplateAsync();
+        _ = _dashboard.WarmUpAsync();
+        await Task.WhenAll(avatarTask, alertsTask, accessTask, masterTask).ConfigureAwait(true);
+        var hasMaster = await masterTask.ConfigureAwait(true);
         RebuildNavigationItems(hasMaster, _access.Capabilities);
 
         var startPage = ResolveStartPage(hasMaster, _access.Capabilities);
-        var startItem = NavigationItems.First(i => i.Page == startPage);
+        var startItem = NavigationItems.FirstOrDefault(i => i.Page == startPage)
+                        ?? NavigationItems.FirstOrDefault();
+        if (startItem is null)
+        {
+            return;
+        }
+
+        startPage = startItem.Page;
         _lastSelectedPage = startPage;
 
-        _suppressNavigation = true;
-        SelectedNavigationItem = startItem;
-        _suppressNavigation = false;
-        _navigationService.Navigate(startPage);
+        if (!_navigationService.IsFrameReady)
+        {
+            try
+            {
+                await _navigationService.WaitForFrameReadyAsync().ConfigureAwait(true);
+            }
+            catch (OperationCanceledException)
+            {
+                System.Diagnostics.Debug.WriteLine("[ShellViewModel] Content frame not ready; home navigation skipped.");
+                return;
+            }
+        }
+
+        ApplyNavigationSelection(startItem, navigate: false);
+        _navigationService.ResetTo(startPage);
+    }
+
+    /// <summary>Top-nav click: always updates selection and navigates (even if already selected).</summary>
+    public void NavigateFromNavItem(NavItemViewModel item)
+    {
+        if (!item.IsEnabled)
+        {
+            return;
+        }
+
+        ApplyNavigationSelection(item, navigate: true);
+    }
+
+    private void ApplyNavigationSelection(NavItemViewModel item, bool navigate)
+    {
+        foreach (var navItem in NavigationItems)
+        {
+            navItem.IsSelected = ReferenceEquals(navItem, item);
+        }
+
+        var previousPage = _lastSelectedPage;
+        _selectedNavigationItem = item;
+        OnPropertyChanged(nameof(SelectedNavigationItem));
+        _lastSelectedPage = item.Page;
+
+        if (navigate && !_suppressNavigation)
+        {
+            var navigated = _navigationService.ResetTo(item.Page);
+            if (!navigated)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[ShellViewModel] Failed to navigate to {item.Page} ({item.Label}).");
+                _lastSelectedPage = previousPage;
+                var revert = NavigationItems.FirstOrDefault(i => i.Page == previousPage)
+                             ?? NavigationItems.FirstOrDefault();
+                if (revert is not null)
+                {
+                    foreach (var navItem in NavigationItems)
+                    {
+                        navItem.IsSelected = ReferenceEquals(navItem, revert);
+                    }
+
+                    _selectedNavigationItem = revert;
+                    OnPropertyChanged(nameof(SelectedNavigationItem));
+                }
+            }
+        }
     }
 
     private static AppPage ResolveStartPage(bool hasMasterData, UserAccessCapabilities c)
     {
-        if (!c.CanAccessUserManagement)
+        if (c.CanAccessDashboard)
+        {
+            return AppPage.Dashboard;
+        }
+
+        if (c.CanAccessTemplates)
+        {
+            return AppPage.Templates;
+        }
+
+        if ((c.CanAccessMasterData || c.CanAccessParts) && hasMasterData)
         {
             return AppPage.MasterData;
         }
 
-        if (!hasMasterData)
+        if (c.CanAccessSettings)
         {
-            return AppPage.Templates;
+            return AppPage.Settings;
         }
 
         return AppPage.Dashboard;
@@ -244,24 +392,12 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
     {
         NavigationItems.Clear();
 
-        if ((c.CanAccessMasterData || c.CanAccessParts) && hasMasterData)
-        {
-            NavigationItems.Add(
-                new NavItemViewModel
-                {
-                    Label = "Master Data",
-                    IconGlyph = "\uE8F1",
-                    Page = AppPage.MasterData,
-                    IsEnabled = true,
-                });
-        }
-
         if (c.CanAccessDashboard)
         {
             NavigationItems.Add(
                 new NavItemViewModel
                 {
-                    Label = "Dashboard",
+                    Label = "Home",
                     IconGlyph = "\uE80F",
                     Page = AppPage.Dashboard,
                     IsEnabled = true,
@@ -274,15 +410,48 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 new NavItemViewModel
                 {
                     Label = "Inventory",
-                    IconGlyph = "\uE80A",
+                    IconGlyph = "\uE179",
                     Page = AppPage.Inventory,
                     IsEnabled = true,
+                    Tooltip = "Legacy parts inventory (Mongo). Not the NestJS WMS workbook.",
                 });
+        }
 
+        if (_adminSession.HasSession)
+        {
+            var wmsGranted = c.CanAccessWmsWorkbook;
             NavigationItems.Add(
                 new NavItemViewModel
                 {
-                    Label = "Templates",
+                    Label = "WMS Workbook",
+                    IconGlyph = "\uE7B8",
+                    Page = AppPage.WmsWorkbook,
+                    IsEnabled = true,
+                    Tooltip = wmsGranted
+                        ? "Warehouse Workbook — receiving, QC, put-away (NestJS WMS API)."
+                        : _access.WmsWorkbookAccessDeniedReason ??
+                          "WMS not available for this sign-in. Use a WMS operator on an enabled organisation.",
+                });
+        }
+
+        if ((c.CanAccessMasterData || c.CanAccessParts) && hasMasterData)
+        {
+            NavigationItems.Add(
+                new NavItemViewModel
+                {
+                    Label = "Master Data",
+                    IconGlyph = "\uF0E2",
+                    Page = AppPage.MasterData,
+                    IsEnabled = true,
+                });
+        }
+
+        if (c.CanAccessTemplates)
+        {
+            NavigationItems.Add(
+                new NavItemViewModel
+                {
+                    Label = "Analytics",
                     IconGlyph = "\uE8A5",
                     Page = AppPage.Templates,
                     IsEnabled = true,
@@ -291,8 +460,17 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
             NavigationItems.Add(
                 new NavItemViewModel
                 {
-                    Label = "Worksheet Relations",
-                    IconGlyph = "\uE8EC",
+                    Label = "Linked Templates",
+                    IconGlyph = "\uE8A7",
+                    Page = AppPage.LinkedTemplates,
+                    IsEnabled = true,
+                });
+
+            NavigationItems.Add(
+                new NavItemViewModel
+                {
+                    Label = "Link Templates",
+                    IconGlyph = "\uE72A",
                     Page = AppPage.WorksheetRelations,
                     IsEnabled = true,
                 });
@@ -310,7 +488,7 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 new NavItemViewModel
                 {
                     Label = "Alerts",
-                    IconGlyph = "\uE7E7",
+                    IconGlyph = "\uEA8F",
                     Page = AppPage.Alerts,
                     IsEnabled = true,
                 });
@@ -319,7 +497,7 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 new NavItemViewModel
                 {
                     Label = "Activities",
-                    IconGlyph = "\uE823",
+                    IconGlyph = "\uE81C",
                     Page = AppPage.Audit,
                     IsEnabled = true,
                 });
@@ -331,7 +509,7 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 new NavItemViewModel
                 {
                     Label = "User Management",
-                    IconGlyph = "\uE77B",
+                    IconGlyph = "\uE716",
                     Page = AppPage.UserManagement,
                     IsEnabled = true,
                 });
@@ -349,7 +527,6 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
                 });
         }
 
-        SyncNavItemLabelsWithSidebar();
     }
 
     private async Task<bool> HasMasterDataTemplateAsync()
@@ -357,11 +534,7 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
         try
         {
             var list = await _templateSchema.GetTemplatesAsync().ConfigureAwait(false);
-            return list.Any(
-                t => string.Equals(
-                    t.Name,
-                    MongoTemplateSchemaService.MasterDataTemplateName,
-                    StringComparison.OrdinalIgnoreCase));
+            return list.Count > 0;
         }
         catch
         {
@@ -373,16 +546,28 @@ public partial class ShellViewModel : ViewModelBase, IShellNavCoordinator
     private void GoBack() => _navigationService.GoBack();
 
     [RelayCommand]
+    private void ToggleTheme() => _themeService.Toggle();
+
+    [RelayCommand]
     private void OpenAccountSettings() => _navigationService.Navigate(AppPage.Settings);
 
     [RelayCommand]
     private void SignOutSession()
     {
+        _lastSelectedPage = AppPage.Dashboard;
+        _navigationService.Clear();
         _adminSession.Clear();
-        SetupPaths.ClearAllSetupStateFiles();
+        // Do NOT delete setup-state.json — it holds orgCode/dbUri needed after re-login
         _setupContext.Refresh();
         CurrentUserName = ResolveDisplayUser();
-        Application.Current.Exit();
+        if (App.MainAppWindow is MainWindow main)
+        {
+            main.ResetToSetup();
+        }
+        else
+        {
+            Application.Current.Exit();
+        }
     }
 
     private string ResolveDisplayUser()

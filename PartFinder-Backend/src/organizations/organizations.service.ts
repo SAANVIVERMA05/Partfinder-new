@@ -12,9 +12,11 @@ import { Model, Types } from 'mongoose';
 import { BanLicenseDto } from './dto/ban-license.dto';
 import { CreateOrganizationDto } from './dto/create-organization.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
+import { resolveInviteDownloadLink } from '../common/invite-download-link.util';
 import { computeValidity } from './org.constants';
 import { PlatformSettingsService } from '../platform/platform-settings.service';
 import { Organization, OrganizationDocument } from './schemas/organization.schema';
+import { isWmsProductEntitled } from './wms-entitlement.util';
 
 @Injectable()
 export class OrganizationsService {
@@ -53,6 +55,11 @@ export class OrganizationsService {
         orgDatabaseUri: row.orgDatabaseUri != null ? String(row.orgDatabaseUri) : null,
         maxUsers: typeof row.maxUsers === 'number' ? row.maxUsers : 50,
         maxParts: typeof row.maxParts === 'number' ? row.maxParts : 100000,
+        wmsEnabled: row.wmsEnabled === true,
+        maxWmsWarehouses:
+          typeof row.maxWmsWarehouses === 'number' ? row.maxWmsWarehouses : 10,
+        maxStockOwners:
+          typeof row.maxStockOwners === 'number' ? row.maxStockOwners : 50,
         createdAt: row.createdAt as Date,
       };
     });
@@ -158,22 +165,79 @@ export class OrganizationsService {
       validUntil: validity.toISOString(),
       maxUsers: org.maxUsers ?? 50,
       maxParts: org.maxParts ?? 100000,
+      wmsEnabled: isWmsProductEntitled(org),
+      maxWmsWarehouses: org.maxWmsWarehouses ?? 10,
+      maxStockOwners: org.maxStockOwners ?? 50,
     };
   }
 
   async create(dto: CreateOrganizationDto) {
-    const existing = await this.orgModel.findOne({ orgCode: dto.orgCode }).exec();
-    if (existing) {
-      throw new ConflictException('Organization code already exists');
-    }
-    const firstAdminEmail = dto.firstAdminEmail.trim().toLowerCase();
-    const temporaryPassword = this.generateTemporaryPassword();
-    const created = new this.orgModel({
-      orgCode: dto.orgCode,
+    await this.persistNewOrganization({
+      orgCode: dto.orgCode.trim(),
       name: dto.name.trim(),
       type: dto.type,
       plan: dto.plan,
-      validity: computeValidity(dto.plan),
+      firstAdminEmail: dto.firstAdminEmail,
+    });
+    return this.findAll();
+  }
+
+  /** Self-serve licence purchase after payment — allocates a unique 6-digit org code. */
+  async createSelfServeLicense(input: {
+    name: string;
+    firstAdminEmail: string;
+    plan?: string;
+    type?: string;
+  }) {
+    const orgCode = await this.allocateOrgCode();
+    const plan = input.plan?.trim() || 'starter';
+    const type = input.type?.trim() || 'standard';
+    const email = input.firstAdminEmail.trim().toLowerCase();
+    const temporaryPassword = await this.persistNewOrganization({
+      orgCode,
+      name: input.name.trim(),
+      type,
+      plan,
+      firstAdminEmail: email,
+    });
+    return {
+      orgCode,
+      temporaryPassword,
+      email,
+      organisationName: input.name.trim(),
+    };
+  }
+
+  private async allocateOrgCode(): Promise<string> {
+    for (let attempt = 0; attempt < 64; attempt++) {
+      const orgCode = String(Math.floor(100000 + Math.random() * 900000));
+      const existing = await this.orgModel.findOne({ orgCode }).exec();
+      if (!existing) {
+        return orgCode;
+      }
+    }
+    throw new ConflictException('Could not allocate an organization code. Try again.');
+  }
+
+  private async persistNewOrganization(input: {
+    orgCode: string;
+    name: string;
+    type: string;
+    plan: string;
+    firstAdminEmail: string;
+  }): Promise<string> {
+    const existing = await this.orgModel.findOne({ orgCode: input.orgCode }).exec();
+    if (existing) {
+      throw new ConflictException('Organization code already exists');
+    }
+    const firstAdminEmail = input.firstAdminEmail.trim().toLowerCase();
+    const temporaryPassword = this.generateTemporaryPassword();
+    const created = new this.orgModel({
+      orgCode: input.orgCode,
+      name: input.name.trim(),
+      type: input.type,
+      plan: input.plan,
+      validity: computeValidity(input.plan),
       status: 'Active',
       licensePermanentlyBanned: false,
       licenseBannedUntil: null,
@@ -189,10 +253,10 @@ export class OrganizationsService {
     await created.save();
     await this.sendFirstAdminInviteEmail({
       email: firstAdminEmail,
-      orgCode: dto.orgCode.trim(),
+      orgCode: input.orgCode.trim(),
       temporaryPassword,
     });
-    return this.findAll();
+    return temporaryPassword;
   }
 
   async update(id: string, dto: UpdateOrganizationDto) {
@@ -215,6 +279,9 @@ export class OrganizationsService {
     if (dto.plan !== undefined) {
       org.plan = dto.plan;
       org.validity = computeValidity(dto.plan);
+    }
+    if (dto.wmsEnabled !== undefined) {
+      org.wmsEnabled = dto.wmsEnabled;
     }
     await org.save();
     return this.findAll();
@@ -312,20 +379,36 @@ export class OrganizationsService {
     orgCode: string;
     temporaryPassword: string;
   }) {
-    const host = this.config.get<string>('INVITE_SMTP_HOST')?.trim() ?? '';
-    const port = Number(this.config.get<string>('INVITE_SMTP_PORT') ?? '587');
-    const user = this.config.get<string>('INVITE_SMTP_USER')?.trim() ?? '';
-    const pass = this.config.get<string>('INVITE_SMTP_PASS') ?? '';
-    const from = this.config.get<string>('INVITE_FROM_EMAIL')?.trim() ?? '';
+    const host =
+      this.config.get<string>('INVITE_SMTP_HOST')?.trim() ||
+      this.config.get<string>('EMAIL_HOST')?.trim() ||
+      '';
+    const port = Number(
+      this.config.get<string>('INVITE_SMTP_PORT') ??
+        this.config.get<string>('EMAIL_PORT') ??
+        '587',
+    );
+    const user =
+      this.config.get<string>('INVITE_SMTP_USER')?.trim() ||
+      this.config.get<string>('EMAIL_USER')?.trim() ||
+      '';
+    const pass =
+      this.config.get<string>('INVITE_SMTP_PASS') ??
+      this.config.get<string>('EMAIL_PASS') ??
+      '';
+    const from =
+      this.config.get<string>('INVITE_FROM_EMAIL')?.trim() ||
+      this.config.get<string>('SMTP_FROM')?.trim() ||
+      '';
     const fromName =
       this.config.get<string>('INVITE_FROM_NAME')?.trim() || 'PartFinder';
-    const downloadLink =
-      this.config.get<string>('INVITE_DOWNLOAD_LINK')?.trim() ||
-      'https://shipspan.com';
-    const secure =
-      (this.config.get<string>('INVITE_SMTP_SECURE') ?? 'false')
-        .toLowerCase()
-        .trim() === 'true';
+    const downloadLink = resolveInviteDownloadLink(
+      this.config.get<string>('INVITE_DOWNLOAD_LINK'),
+    );
+    const secureEnv =
+      this.config.get<string>('INVITE_SMTP_SECURE') ??
+      (port === 465 ? 'true' : 'false');
+    const secure = secureEnv.toLowerCase().trim() === 'true';
 
     if (!host || !user || !pass || !from) {
       return;

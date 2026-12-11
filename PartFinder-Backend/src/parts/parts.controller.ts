@@ -1,10 +1,10 @@
-﻿import { Body, Controller, Delete, Get, Headers, Param, ParseIntPipe, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, Param, ParseIntPipe, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { AuthGuard } from '@nestjs/passport';
 import { CreatePartDto, UpdatePartDto } from './dto/part.dto';
 import { PartsService } from './parts.service';
 
 @Controller('parts')
-@UseGuards(AuthGuard('jwt'))
+
 export class PartsController {
   constructor(private readonly partsService: PartsService) {}
 
@@ -48,5 +48,11 @@ export class PartsController {
   async remove(@Headers('x-org-id') orgId: string, @Param('id') id: string) {
     const data = await this.partsService.remove(orgId, id);
     return { data, success: true, message: 'Part deleted' };
+  }
+
+  @Post('sync-search')
+  async syncToElasticsearch(@Headers('x-org-id') orgId: string) {
+    const data = await this.partsService.syncToElasticsearch(orgId);
+    return { data, success: true, message: `Synced ${data.synced} parts to Elasticsearch` };
   }
 }

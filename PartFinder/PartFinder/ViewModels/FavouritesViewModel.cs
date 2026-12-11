@@ -10,12 +10,23 @@ public partial class FavouritesViewModel : ViewModelBase
 {
     private readonly IFavouriteStore _favouriteStore;
     private readonly ITemplateSchemaService _templateSchema;
+    private readonly IMasterDataRecordsService _records;
+    private readonly WorksheetRelationCleanupService _relationCleanup;
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcherQueue;
 
-    public FavouritesViewModel(IFavouriteStore favouriteStore, ITemplateSchemaService templateSchema)
+    // Kept so OnFavouritesChanged can add newly-starred templates without a full reload
+    private IReadOnlyList<PartTemplateDefinition> _allTemplates = Array.Empty<PartTemplateDefinition>();
+
+    public FavouritesViewModel(
+        IFavouriteStore favouriteStore,
+        ITemplateSchemaService templateSchema,
+        IMasterDataRecordsService records,
+        WorksheetRelationCleanupService relationCleanup)
     {
         _favouriteStore = favouriteStore;
         _templateSchema = templateSchema;
+        _records = records;
+        _relationCleanup = relationCleanup;
         _dispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
 
         FavouriteTemplates.CollectionChanged += OnFavouriteTemplatesCollectionChanged;
@@ -30,9 +41,10 @@ public partial class FavouritesViewModel : ViewModelBase
 
     public bool IsEmpty => FavouriteTemplates.Count == 0;
 
-    public bool CanGoPrevious => ActiveIndex > 0;
+    // Always enabled when there are at least 2 cards — navigation is circular
+    public bool CanGoPrevious => FavouriteTemplates.Count > 1;
 
-    public bool CanGoNext => ActiveIndex < FavouriteTemplates.Count - 1;
+    public bool CanGoNext => FavouriteTemplates.Count > 1;
 
     public string IndexLabel =>
         FavouriteTemplates.Count == 0
@@ -74,19 +86,17 @@ public partial class FavouritesViewModel : ViewModelBase
     [RelayCommand]
     private void GoNext()
     {
-        if (CanGoNext)
-        {
-            ActiveIndex++;
-        }
+        if (FavouriteTemplates.Count < 2) return;
+        // Wrap around: last → first
+        ActiveIndex = (ActiveIndex + 1) % FavouriteTemplates.Count;
     }
 
     [RelayCommand]
     private void GoPrevious()
     {
-        if (CanGoPrevious)
-        {
-            ActiveIndex--;
-        }
+        if (FavouriteTemplates.Count < 2) return;
+        // Wrap around: first → last
+        ActiveIndex = (ActiveIndex - 1 + FavouriteTemplates.Count) % FavouriteTemplates.Count;
     }
 
     [RelayCommand]
@@ -120,10 +130,20 @@ public partial class FavouritesViewModel : ViewModelBase
         }
         else
         {
+            // Starred — update existing card or add new one
             var card = FavouriteTemplates.FirstOrDefault(c => c.Template.Id == templateId);
             if (card is not null)
             {
                 card.IsFavourite = true;
+            }
+            else
+            {
+                var template = _allTemplates.FirstOrDefault(t => string.Equals(t.Id, templateId, StringComparison.Ordinal));
+                if (template is not null)
+                {
+                    FavouriteTemplates.Add(new FavouriteCardViewModel(template, isFavourite: true));
+                    ActiveIndex = FavouriteTemplates.Count - 1;
+                }
             }
         }
     }
@@ -140,6 +160,7 @@ public partial class FavouritesViewModel : ViewModelBase
             return;
         }
 
+        await _relationCleanup.DeleteAllRelationsInvolvingTemplateAsync(templateId).ConfigureAwait(true);
         await _templateSchema.DeleteTemplateAsync(templateId).ConfigureAwait(true);
 
         var card = FavouriteTemplates.FirstOrDefault(c => c.Template.Id == templateId);
@@ -174,8 +195,10 @@ public partial class FavouritesViewModel : ViewModelBase
 
     // ── Load ──────────────────────────────────────────────────────────────────
 
-    public Task LoadAsync(IReadOnlyList<PartTemplateDefinition> allTemplates)
+    public async Task LoadAsync(IReadOnlyList<PartTemplateDefinition> allTemplates)
     {
+        _allTemplates = allTemplates;
+
         var favouriteIds = _favouriteStore.GetAll();
 
         FavouriteTemplates.Clear();
@@ -187,14 +210,23 @@ public partial class FavouritesViewModel : ViewModelBase
 
             if (template is not null)
             {
-                FavouriteTemplates.Add(new FavouriteCardViewModel(template, isFavourite: true));
+                // Fetch actual data rows for this template
+                IReadOnlyList<MasterDataRowRecord> rows;
+                try
+                {
+                    rows = await _records.GetRowsAsync(template.Id).ConfigureAwait(true);
+                }
+                catch
+                {
+                    rows = Array.Empty<MasterDataRowRecord>();
+                }
+
+                FavouriteTemplates.Add(new FavouriteCardViewModel(template, isFavourite: true, records: rows));
             }
         }
 
         ActiveIndex = 0;
         NotifyAllState();
-
-        return Task.CompletedTask;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -204,7 +236,7 @@ public partial class FavouritesViewModel : ViewModelBase
         NotifyAllState();
     }
 
-    private void OnFavouritesChanged(object? sender, EventArgs e)
+    private async void OnFavouritesChanged(object? sender, EventArgs e)
     {
         if (_dispatcherQueue != null && !_dispatcherQueue.HasThreadAccess)
         {
@@ -212,10 +244,62 @@ public partial class FavouritesViewModel : ViewModelBase
             return;
         }
 
-        var favouriteIds = _favouriteStore.GetAll();
-        foreach (var card in FavouriteTemplates)
+        try
         {
-            card.IsFavourite = favouriteIds.Contains(card.Template.Id);
+            var favouriteIds = _favouriteStore.GetAll();
+
+            // Remove cards that are no longer favourites
+            var toRemove = FavouriteTemplates
+                .Where(card => !favouriteIds.Contains(card.Template.Id))
+                .ToList();
+
+            foreach (var card in toRemove)
+            {
+                FavouriteTemplates.Remove(card);
+            }
+
+            // Add newly-starred templates without blocking the UI thread
+            foreach (var id in favouriteIds)
+            {
+                var existingCard = FavouriteTemplates.FirstOrDefault(c => c.Template.Id == id);
+                if (existingCard is not null)
+                {
+                    existingCard.IsFavourite = true;
+                    continue;
+                }
+
+                var template = _allTemplates.FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.Ordinal));
+                if (template is not null)
+                {
+                    IReadOnlyList<MasterDataRowRecord> rows;
+                    try
+                    {
+                        rows = await _records.GetRowsAsync(template.Id).ConfigureAwait(true);
+                    }
+                    catch
+                    {
+                        rows = Array.Empty<MasterDataRowRecord>();
+                    }
+
+                    if (!FavouriteTemplates.Any(c => c.Template.Id == id))
+                    {
+                        FavouriteTemplates.Add(new FavouriteCardViewModel(template, isFavourite: true, records: rows));
+                    }
+                }
+            }
+
+            if (FavouriteTemplates.Count > 0)
+            {
+                ActiveIndex = Math.Clamp(ActiveIndex, 0, FavouriteTemplates.Count - 1);
+            }
+            else
+            {
+                ActiveIndex = 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[FavouritesViewModel] OnFavouritesChanged failed: {ex.Message}");
         }
     }
 

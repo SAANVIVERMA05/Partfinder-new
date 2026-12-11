@@ -3,7 +3,9 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using PartFinder.Models;
 using PartFinder.Services;
+using System.Collections.ObjectModel;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Windows.Storage.Streams;
 using System.Threading;
@@ -18,6 +20,12 @@ public partial class SettingsViewModel : ViewModelBase
     private readonly LocalProfileStore _profile;
     private readonly ActivityLogger _activityLogger;
     private readonly IAppStateStore _appState;
+    private readonly ILocalSetupContext _setupContext;
+    private readonly MongoSessionService _sessionService;
+    private readonly IOrgUserDirectoryService _users;
+    private readonly ICurrentUserAccessService _access;
+    private readonly ITemplateSchemaService _templates;
+    private readonly CatalogBrowseSessionStore _catalogSession;
     private string? _pendingTwoFactorSecret;
 
     public SettingsViewModel(
@@ -25,20 +33,46 @@ public partial class SettingsViewModel : ViewModelBase
         AdminSessionStore session,
         LocalProfileStore profile,
         ActivityLogger activityLogger,
-        IAppStateStore appState)
+        IAppStateStore appState,
+        ILocalSetupContext setupContext,
+        MongoSessionService sessionService,
+        IOrgUserDirectoryService users,
+        ICurrentUserAccessService access,
+        ITemplateSchemaService templates,
+        CatalogBrowseSessionStore catalogSession)
     {
         _security = security;
         _session = session;
         _profile = profile;
         _activityLogger = activityLogger;
         _appState = appState;
+        _setupContext = setupContext;
+        _sessionService = sessionService;
+        _users = users;
+        _access = access;
+        _templates = templates;
+        _catalogSession = catalogSession;
+        _setupContext.Refresh();
         RefreshAllState();
     }
 
+    /// <summary>Org code from local setup state.</summary>
+    public string OrgCode =>
+        !string.IsNullOrWhiteSpace(_setupContext.OrgCode) ? _setupContext.OrgCode! : "—";
+
     /// <summary>Real organization name from the license server.</summary>
-    public string OrgDisplayName => string.IsNullOrWhiteSpace(_appState.OrgDisplayName)
-        ? "—"
-        : _appState.OrgDisplayName;
+    public string OrgDisplayName
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(_appState.OrgDisplayName))
+                return _appState.OrgDisplayName;
+            // Fallback: use OrgCode from local setup state (available after logout+restart)
+            if (!string.IsNullOrWhiteSpace(_setupContext.OrgCode))
+                return _setupContext.OrgCode!;
+            return "—";
+        }
+    }
 
     /// <summary>Plan from the license server (e.g. "starter", "pro") — Title-cased for display.</summary>
     public string OrgPlanDisplay
@@ -59,11 +93,26 @@ public partial class SettingsViewModel : ViewModelBase
         }
     }
 
+    /// <summary>
+    /// Called when the Settings page is navigated to — refreshes org info from AppStateStore
+    /// so the ORGANIZATION section always shows the latest data fetched at login.
+    /// </summary>
+    public void RefreshOrgInfo()
+    {
+        _setupContext.Refresh();
+        OnPropertyChanged(nameof(OrgCode));
+        OnPropertyChanged(nameof(OrgDisplayName));
+        OnPropertyChanged(nameof(OrgPlanDisplay));
+    }
+
     private static string ToTitleCase(string s) =>
         string.IsNullOrWhiteSpace(s) ? s : char.ToUpperInvariant(s[0]) + s[1..].ToLowerInvariant();
 
     [ObservableProperty]
     private string _profileName = string.Empty;
+
+    /// <summary>True when the user is allowed to edit their profile name (org creator only).</summary>
+    public bool CanEditProfileName => _access.Capabilities.CanAccessUserManagement;
 
     [ObservableProperty]
     private string _profileMessage = string.Empty;
@@ -89,10 +138,65 @@ public partial class SettingsViewModel : ViewModelBase
     [ObservableProperty]
     private bool _appLockEnabled;
 
+    private bool _syncingAppLockFromStore;
+
+    public string AppLockStatusDisplay =>
+        AppLockEnabled ? "Required when the app opens" : "Not enabled";
+
     partial void OnAppLockEnabledChanged(bool value)
     {
+        if (_syncingAppLockFromStore)
+        {
+            return;
+        }
+
         _security.SetAppLockEnabled(value);
         _activityLogger.LogUserAction("App Lock", value ? "Windows Hello lock enabled" : "Windows Hello lock disabled");
+        OnPropertyChanged(nameof(AppLockStatusDisplay));
+    }
+
+    private string _baselineProfileName = string.Empty;
+    private string _baselineProfileDepartment = string.Empty;
+    private string _baselineProfileDesignation = string.Empty;
+    private string _baselineProfileBio = string.Empty;
+
+    public bool HasProfileChanges =>
+        NormalizeProfileField(ProfileName) != _baselineProfileName
+        || NormalizeProfileField(ProfileDepartment) != _baselineProfileDepartment
+        || NormalizeProfileField(ProfileDesignation) != _baselineProfileDesignation
+        || NormalizeProfileField(ProfileBio) != _baselineProfileBio;
+
+    public bool CanSaveProfile => HasProfileChanges;
+
+    public bool CanUpdatePassword =>
+        !string.IsNullOrWhiteSpace(ChangeCurrentPassword)
+        && !string.IsNullOrWhiteSpace(ChangeNewPassword)
+        && string.Equals(ChangeNewPassword, ChangeConfirmPassword, StringComparison.Ordinal)
+        && IsStrongPassword(ChangeNewPassword);
+
+    private static string NormalizeProfileField(string? value) => value?.Trim() ?? string.Empty;
+
+    private void CaptureProfileBaseline()
+    {
+        _baselineProfileName = NormalizeProfileField(ProfileName);
+        _baselineProfileDepartment = NormalizeProfileField(ProfileDepartment);
+        _baselineProfileDesignation = NormalizeProfileField(ProfileDesignation);
+        _baselineProfileBio = NormalizeProfileField(ProfileBio);
+        NotifyProfileDirtyState();
+    }
+
+    private void NotifyProfileDirtyState()
+    {
+        OnPropertyChanged(nameof(HasProfileChanges));
+        OnPropertyChanged(nameof(CanSaveProfile));
+        SaveProfileCommand.NotifyCanExecuteChanged();
+        DiscardProfileChangesCommand.NotifyCanExecuteChanged();
+    }
+
+    private void NotifyPasswordFormState()
+    {
+        OnPropertyChanged(nameof(CanUpdatePassword));
+        ChangePasswordCommand.NotifyCanExecuteChanged();
     }
 
     [ObservableProperty]
@@ -141,6 +245,30 @@ public partial class SettingsViewModel : ViewModelBase
     private string _profileDepartment = string.Empty;
 
     [ObservableProperty]
+    private string _profileDesignation = string.Empty;
+
+    [ObservableProperty]
+    private string _profileBio = string.Empty;
+
+    [ObservableProperty]
+    private string _profileRoleDisplay = "—";
+
+    [ObservableProperty]
+    private string _profileStatusDisplay = "—";
+
+    [ObservableProperty]
+    private string _profilePartsAccessDisplay = "—";
+
+    [ObservableProperty]
+    private string _profileTemplatePermissionsDisplay = "—";
+
+    [ObservableProperty]
+    private string _profileMasterDataPermissionsDisplay = "—";
+
+    [ObservableProperty]
+    private string _profileMemberSinceDisplay = "Not available";
+
+    [ObservableProperty]
     private ImageSource? _avatarImageSource;
 
     /// <summary>Initials fallback when no avatar photo is set.</summary>
@@ -166,6 +294,10 @@ public partial class SettingsViewModel : ViewModelBase
     [ObservableProperty]
     private string _changePasswordMessage = string.Empty;
 
+    partial void OnChangeCurrentPasswordChanged(string value) => NotifyPasswordFormState();
+
+    partial void OnChangeConfirmPasswordChanged(string value) => NotifyPasswordFormState();
+
     partial void OnChangeNewPasswordChanged(string value)
     {
         OnPropertyChanged(nameof(PasswordStrengthScore));
@@ -175,6 +307,7 @@ public partial class SettingsViewModel : ViewModelBase
         OnPropertyChanged(nameof(PasswordStrengthBar2));
         OnPropertyChanged(nameof(PasswordStrengthBar3));
         OnPropertyChanged(nameof(PasswordStrengthBar4));
+        NotifyPasswordFormState();
     }
 
     public int PasswordStrengthScore => GetPasswordStrengthScore(ChangeNewPassword);
@@ -238,7 +371,14 @@ public partial class SettingsViewModel : ViewModelBase
     partial void OnProfileNameChanged(string value)
     {
         OnPropertyChanged(nameof(AvatarInitial));
+        NotifyProfileDirtyState();
     }
+
+    partial void OnProfileDepartmentChanged(string value) => NotifyProfileDirtyState();
+
+    partial void OnProfileDesignationChanged(string value) => NotifyProfileDirtyState();
+
+    partial void OnProfileBioChanged(string value) => NotifyProfileDirtyState();
 
     partial void OnAvatarImageSourceChanged(ImageSource? value)
     {
@@ -292,7 +432,7 @@ public partial class SettingsViewModel : ViewModelBase
 
     public string PasscodeStatusText => PasscodeIsConfigured ? "Configured" : "Not configured";
 
-    public string TwoFactorStatusDetail => TwoFactorEnabled ? "Enabled on this device" : "Not enabled on this device";
+    public string TwoFactorStatusDetail => TwoFactorEnabled ? "Enabled for your account" : "Not enabled for your account";
 
     public string AdminSessionStatusText => AdminSessionActive
         ? $"Signed in: {SessionEmailDisplay}"
@@ -326,7 +466,10 @@ public partial class SettingsViewModel : ViewModelBase
         _session.Load();
         _profile.Load();
         PasscodeIsConfigured = _security.PasscodeIsSet;
+        _syncingAppLockFromStore = true;
         AppLockEnabled = _security.AppLockEnabled;
+        _syncingAppLockFromStore = false;
+        OnPropertyChanged(nameof(AppLockStatusDisplay));
         ShowAppLockEditor = false;
         TwoFactorEnabled = _security.TwoFactorEnabled;
         TwoFactorSetupVisible = false;
@@ -347,11 +490,27 @@ public partial class SettingsViewModel : ViewModelBase
             emailToShow = TryReadAdminEmailFromSetup();
         }
         SessionEmailDisplay = string.IsNullOrWhiteSpace(emailToShow) ? "—" : emailToShow;
+
         ProfileName = _profile.DisplayName ?? string.Empty;
         ProfileDepartment = _profile.Department ?? string.Empty;
+        ProfileDesignation = _profile.Designation ?? string.Empty;
+        ProfileBio = _profile.Bio ?? string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(emailToShow) && emailToShow != "—")
+        {
+            _ = LoadProfileFromDirectoryAsync(emailToShow);
+            _ = SyncTwoFactorStateFromAccountAsync(emailToShow);
+        }
+        else
+        {
+            ApplyCapabilitiesOnlyProfile();
+        }
+
         _ = LoadAvatarAsync(_profile.AvatarPath);
+        CaptureProfileBaseline();
         OnPropertyChanged(nameof(IsStartTwoFactorEnabled));
         OnPropertyChanged(nameof(TwoFactorStatusText));
+        NotifyPasswordFormState();
     }
 
     [RelayCommand]
@@ -365,24 +524,266 @@ public partial class SettingsViewModel : ViewModelBase
         ChangePasswordMessage = string.Empty;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanSaveProfile))]
     private void SaveProfile()
     {
         ProfileMessage = string.Empty;
-        var trimmed = ProfileName.Trim();
-        if (trimmed.Length > 80)
+
+        var canEditName = _access.Capabilities.CanAccessUserManagement;
+        var trimmedName = ProfileName.Trim();
+        if (canEditName && trimmedName.Length > 80)
         {
             ProfileMessage = "Profile name must be 80 characters or fewer.";
             return;
         }
 
-        _profile.SaveProfile(trimmed, ProfileDepartment.Trim());
-        ProfileName = _profile.DisplayName ?? string.Empty;
+        var nameToSave = canEditName
+            ? trimmedName
+            : (_profile.DisplayName ?? trimmedName);
+
+        _profile.SaveProfile(
+            nameToSave,
+            ProfileDepartment.Trim(),
+            ProfileDesignation.Trim(),
+            ProfileBio.Trim());
+
+        if (canEditName)
+        {
+            ProfileName = _profile.DisplayName ?? string.Empty;
+        }
+
         ProfileDepartment = _profile.Department ?? string.Empty;
-        ProfileMessage = string.IsNullOrWhiteSpace(ProfileName)
-            ? "Profile name cleared. Email will be shown."
-            : "Profile name updated.";
-        _activityLogger.LogUserAction("Profile Updated", $"Display name set to \"{ProfileName}\"");
+        ProfileDesignation = _profile.Designation ?? string.Empty;
+        ProfileBio = _profile.Bio ?? string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(nameToSave))
+        {
+            var email = SessionEmailDisplay;
+            if (string.IsNullOrWhiteSpace(email) || email == "—")
+            {
+                _setupContext.Refresh();
+                email = _setupContext.AdminEmail?.Trim()
+                    ?? _session.Email?.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(email))
+            {
+                _ = SyncProfileDisplayNameToDirectoryAsync(email, nameToSave);
+            }
+        }
+
+        ProfileMessage = "Profile updated.";
+        _activityLogger.LogUserAction("Profile Updated", $"Profile saved for \"{SessionEmailDisplay}\"");
+        CaptureProfileBaseline();
+    }
+
+    public void UseEmailProfile()
+    {
+        ProfileMessage = string.Empty;
+        ProfileName = string.Empty;
+
+        _profile.SaveProfile(
+            null,
+            ProfileDepartment.Trim(),
+            ProfileDesignation.Trim(),
+            ProfileBio.Trim());
+
+        OnPropertyChanged(nameof(AvatarInitial));
+        ProfileMessage = "Email will now be shown as display name.";
+        CaptureProfileBaseline();
+    }
+
+    private async Task SyncProfileDisplayNameToDirectoryAsync(string email, string displayName)
+    {
+        try
+        {
+            await _users.UpdateOrgAdminDisplayNameAsync(email, displayName).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Local profile remains saved; Team Management overlays local name on load.
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanSaveProfile))]
+    private void DiscardProfileChanges()
+    {
+        ProfileMessage = string.Empty;
+        _profile.Load();
+
+        if (CanEditProfileName)
+        {
+            ProfileName = _profile.DisplayName ?? string.Empty;
+        }
+
+        ProfileDepartment = _profile.Department ?? string.Empty;
+        ProfileDesignation = _profile.Designation ?? string.Empty;
+        ProfileBio = _profile.Bio ?? string.Empty;
+        CaptureProfileBaseline();
+    }
+
+    private async Task LoadProfileFromDirectoryAsync(string email)
+    {
+        OrgAppUserSummary? record = null;
+        try
+        {
+            record = await _users.FindByEmailAsync(email).ConfigureAwait(true);
+            if (record is not null)
+            {
+                await ApplyOrgUserToProfileAsync(record).ConfigureAwait(true);
+            }
+            else
+            {
+                ApplyCapabilitiesOnlyProfile();
+                if (string.IsNullOrWhiteSpace(ProfileName))
+                {
+                    ProfileName = _profile.DisplayName ?? string.Empty;
+                }
+            }
+        }
+        catch
+        {
+            ApplyCapabilitiesOnlyProfile();
+        }
+
+        await ApplyMemberSinceDisplayAsync(email, record).ConfigureAwait(true);
+        OnPropertyChanged(nameof(AvatarInitial));
+        CaptureProfileBaseline();
+    }
+
+    private async Task ApplyMemberSinceDisplayAsync(string email, OrgAppUserSummary? record)
+    {
+        if (record is not null && record.InvitedAtUtc != default)
+        {
+            ProfileMemberSinceDisplay = FormatMemberSinceDisplay(record.InvitedAtUtc);
+            return;
+        }
+
+        var adminSince = await _users.GetOrgAdminCreatedAtUtcAsync(email).ConfigureAwait(true);
+        if (adminSince is { } adminUtc && adminUtc != default)
+        {
+            ProfileMemberSinceDisplay = FormatMemberSinceDisplay(adminUtc);
+            return;
+        }
+
+        var bootstrap = await _users.GetTenantBootstrapDateUtcAsync().ConfigureAwait(true);
+        if (bootstrap is { } bootUtc && bootUtc != default)
+        {
+            ProfileMemberSinceDisplay = FormatMemberSinceDisplay(bootUtc);
+            return;
+        }
+
+        ProfileMemberSinceDisplay = "Not available";
+    }
+
+    private void ApplyCapabilitiesOnlyProfile()
+    {
+        var caps = _access.Capabilities;
+        ProfileRoleDisplay = caps.CanAccessUserManagement ? "Administrator" : "Employee";
+        ProfileStatusDisplay = "Active";
+        ProfilePartsAccessDisplay = caps.PartsAllTemplates
+            ? "All part templates"
+            : caps.AllowedTemplateIds.Count > 0
+                ? $"{caps.AllowedTemplateIds.Count} assigned template(s)"
+                : "—";
+        ProfileTemplatePermissionsDisplay = FormatTemplatePermissions(caps);
+        ProfileMasterDataPermissionsDisplay = FormatMasterDataPermissions(caps);
+    }
+
+    private async Task ApplyOrgUserToProfileAsync(OrgAppUserSummary record)
+    {
+        if (string.IsNullOrWhiteSpace(_profile.DisplayName))
+        {
+            ProfileName = record.Name;
+        }
+
+        ProfileRoleDisplay = record.Role;
+        ProfileStatusDisplay = record.Status;
+        ProfileTemplatePermissionsDisplay = FormatTemplatePermissions(record.TemplatePermissions);
+        ProfileMasterDataPermissionsDisplay = FormatMasterDataPermissions(record.MasterDataPermissions);
+
+        if (string.Equals(record.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            ProfilePartsAccessDisplay = "Full access (all templates)";
+        }
+        else if (record.PartsAllTemplates)
+        {
+            ProfilePartsAccessDisplay = "All part templates";
+        }
+        else
+        {
+            try
+            {
+                var all = await _templates.GetTemplatesAsync().ConfigureAwait(true);
+                var names = all
+                    .Where(t => record.AllowedTemplateIds.Contains(t.Id, StringComparer.OrdinalIgnoreCase))
+                    .Select(t => t.Name)
+                    .OrderBy(n => n)
+                    .ToList();
+                ProfilePartsAccessDisplay = names.Count > 0
+                    ? string.Join(", ", names)
+                    : record.PartsScopeDisplay;
+            }
+            catch
+            {
+                ProfilePartsAccessDisplay = record.PartsScopeDisplay;
+            }
+        }
+    }
+
+    private static string FormatMemberSinceDisplay(DateTime utc) =>
+        utc == default ? "Not available" : utc.ToLocalTime().ToString("dd MMM yyyy");
+
+    private static string FormatTemplatePermissions(TemplatePermissionsDto? p)
+    {
+        if (p is null)
+        {
+            return "None configured";
+        }
+
+        var parts = new List<string>();
+        if (p.View) parts.Add("View");
+        if (p.Add) parts.Add("Add");
+        if (p.Edit) parts.Add("Edit");
+        if (p.Delete) parts.Add("Delete");
+        return parts.Count > 0 ? string.Join(", ", parts) : "None";
+    }
+
+    private static string FormatTemplatePermissions(UserAccessCapabilities caps)
+    {
+        var parts = new List<string>();
+        if (caps.CanViewTemplate) parts.Add("View");
+        if (caps.CanAddTemplate) parts.Add("Add");
+        if (caps.CanEditTemplate) parts.Add("Edit");
+        if (caps.CanDeleteTemplate) parts.Add("Delete");
+        return parts.Count > 0 ? string.Join(", ", parts) : "None";
+    }
+
+    private static string FormatMasterDataPermissions(MasterDataPermissionsDto? p)
+    {
+        if (p is null)
+        {
+            return "None configured";
+        }
+
+        var parts = new List<string>();
+        if (p.View) parts.Add("View");
+        if (p.Edit) parts.Add("Edit");
+        if (p.Add) parts.Add("Add");
+        if (p.Delete) parts.Add("Delete");
+        if (p.Copy) parts.Add("Copy");
+        return parts.Count > 0 ? string.Join(", ", parts) : "None";
+    }
+
+    private static string FormatMasterDataPermissions(UserAccessCapabilities caps)
+    {
+        var parts = new List<string>();
+        if (caps.CanViewMasterData) parts.Add("View");
+        if (caps.CanEditMasterData) parts.Add("Edit");
+        if (caps.CanAddMasterData) parts.Add("Add");
+        if (caps.CanDeleteMasterData) parts.Add("Delete");
+        if (caps.CanCopyMasterData) parts.Add("Copy");
+        return parts.Count > 0 ? string.Join(", ", parts) : "None";
     }
 
     [RelayCommand]
@@ -414,20 +815,8 @@ public partial class SettingsViewModel : ViewModelBase
             catch { /* fall through to default */ }
         }
 
-        // No custom photo — load default Assets/profile.jpg via stream so it's fully loaded before binding
-        try
-        {
-            var defaultFile = await StorageFile.GetFileFromApplicationUriAsync(
-                new Uri("ms-appx:///Assets/profile.jpg"));
-            using var defaultStream = await defaultFile.OpenReadAsync();
-            var defaultBitmap = new BitmapImage();
-            await defaultBitmap.SetSourceAsync(defaultStream);
-            AvatarImageSource = defaultBitmap;
-        }
-        catch
-        {
-            AvatarImageSource = null;
-        }
+        // No custom photo — keep null so initials fallback is rendered
+        AvatarImageSource = null;
     }
 
     [RelayCommand]
@@ -587,8 +976,16 @@ public partial class SettingsViewModel : ViewModelBase
         TwoFactorConfirmCode = string.Empty;
         TwoFactorEnabled = true;
         TwoFactorMessage =
-            "Two-factor authentication is on. Use your authenticator app when resetting password or passcode.";
+            "Two-factor authentication is on and linked to your email account.";
         _activityLogger.LogUserAction("2FA Enabled", "Two-factor authentication was enabled");
+
+        var activeEmail = ResolveActiveUserEmail();
+        var directorySynced = false;
+        if (!string.IsNullOrWhiteSpace(activeEmail) && syncedSecret is not null)
+        {
+            directorySynced = await _users.SetTwoFactorForEmailAsync(activeEmail, syncedSecret, true, ct)
+                .ConfigureAwait(true);
+        }
 
         _session.Load();
         if (_session.HasSession && _session.AccessToken is not null && syncedSecret is not null)
@@ -596,20 +993,15 @@ public partial class SettingsViewModel : ViewModelBase
             var (syncOk, syncErr) =
                 await AdminAuthApiClient.SyncTotpSecretAsync(_session.AccessToken, syncedSecret, ct)
                     .ConfigureAwait(true);
-            if (!syncOk)
+            if (!syncOk && !directorySynced)
             {
                 TwoFactorMessage +=
-                    " Server sync failed (needed for forgot password on the server): " + (syncErr ?? "unknown error");
-            }
-            else
-            {
-                TwoFactorMessage += " Secret synced to the server for forgot-password recovery.";
+                    " Server sync failed: " + (syncErr ?? "unknown error");
             }
         }
-        else
+        else if (!directorySynced)
         {
-            TwoFactorMessage +=
-                " Sign in below, then tap \"Sync 2FA to server\" so forgot-password recovery works.";
+            TwoFactorMessage += " Saved locally; could not reach shared database to link across devices.";
         }
     }
 
@@ -675,6 +1067,12 @@ public partial class SettingsViewModel : ViewModelBase
         TwoFactorMessage = "Two-factor authentication is off.";
         _activityLogger.LogUserAction("2FA Disabled", "Two-factor authentication was disabled");
 
+        var activeEmail = ResolveActiveUserEmail();
+        if (!string.IsNullOrWhiteSpace(activeEmail))
+        {
+            _ = await _users.SetTwoFactorForEmailAsync(activeEmail, null, false, ct).ConfigureAwait(true);
+        }
+
         _session.Load();
         if (_session.HasSession && _session.AccessToken is not null)
         {
@@ -684,6 +1082,49 @@ public partial class SettingsViewModel : ViewModelBase
             {
                 TwoFactorMessage += " Could not clear server copy: " + (err ?? "unknown");
             }
+        }
+    }
+
+    private string? ResolveActiveUserEmail()
+    {
+        var email = _session.Email;
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            email = TryReadAdminEmailFromSetup();
+        }
+
+        if (string.IsNullOrWhiteSpace(email) && !string.IsNullOrWhiteSpace(SessionEmailDisplay) && SessionEmailDisplay != "—")
+        {
+            email = SessionEmailDisplay;
+        }
+
+        return string.IsNullOrWhiteSpace(email) ? null : email.Trim();
+    }
+
+    private async Task SyncTwoFactorStateFromAccountAsync(string email)
+    {
+        try
+        {
+            var state = await _users.GetTwoFactorForEmailAsync(email).ConfigureAwait(true);
+            if (state is null)
+            {
+                return;
+            }
+
+            if (state.Enabled && !string.IsNullOrWhiteSpace(state.Secret))
+            {
+                _security.SetTwoFactor(state.Secret, true);
+                TwoFactorEnabled = true;
+            }
+            else
+            {
+                _security.DisableTwoFactor();
+                TwoFactorEnabled = false;
+            }
+        }
+        catch
+        {
+            // Keep local state if directory lookup fails.
         }
     }
 
@@ -740,33 +1181,42 @@ public partial class SettingsViewModel : ViewModelBase
         AdminSessionActive = true;
         SessionEmailDisplay = email;
         _activityLogger.LogLogin(email);
+
+        // Track session in MongoDB (fire-and-forget, non-blocking)
+        _ = CreateLoginSessionAsync(email, ct);
     }
 
     [RelayCommand]
-    private void Logout()
+    private async Task LogoutAsync()
     {
         _activityLogger.LogLogout(SessionEmailDisplay != "—" ? SessionEmailDisplay : "unknown");
+        await _activityLogger.FlushAsync().ConfigureAwait(true);
+
+        // Deactivate current session in MongoDB
+        await DeactivateCurrentSessionAsync().ConfigureAwait(true);
+
         _session.Clear();
-        SetupPaths.ClearAllSetupStateFiles();
+        // Do NOT delete setup-state.json — it holds orgCode/dbUri needed after re-login
         AdminSessionActive = false;
         SessionEmailDisplay = "—";
         LoginMessage = "Signed out.";
         ChangePasswordMessage = string.Empty;
         ShowServerAccountEditor = false;
-        Application.Current.Exit();
+
+        if (Application.Current is App && App.MainAppWindow is MainWindow main)
+        {
+            main.ResetToSetup();
+        }
+        else
+        {
+            Application.Current.Exit();
+        }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanUpdatePassword))]
     private async Task ChangePasswordAsync(CancellationToken ct)
     {
         ChangePasswordMessage = string.Empty;
-        _session.Load();
-        if (!_session.HasSession || _session.AccessToken is null)
-        {
-            ChangePasswordMessage = "Sign in with your admin email and password first.";
-            return;
-        }
-
         if (string.IsNullOrWhiteSpace(ChangeCurrentPassword) ||
             string.IsNullOrWhiteSpace(ChangeNewPassword) ||
             string.IsNullOrWhiteSpace(ChangeConfirmPassword))
@@ -787,12 +1237,35 @@ public partial class SettingsViewModel : ViewModelBase
             return;
         }
 
-        var (ok, err) = await AdminAuthApiClient.ChangePasswordAsync(
-                _session.AccessToken,
+        _setupContext.Refresh();
+        var orgCode = _setupContext.OrgCode?.Trim();
+        var email = _session.Email?.Trim();
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            email = _setupContext.AdminEmail?.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(email) &&
+            !string.IsNullOrWhiteSpace(SessionEmailDisplay) &&
+            SessionEmailDisplay != "—")
+        {
+            email = SessionEmailDisplay.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(orgCode) || string.IsNullOrWhiteSpace(email))
+        {
+            ChangePasswordMessage = "Organisation details are missing. Please complete setup first.";
+            return;
+        }
+
+        var (ok, err) = await SetupApiClient.ChangePasswordAsync(
+                orgCode,
+                email,
                 ChangeCurrentPassword,
                 ChangeNewPassword,
                 ct)
             .ConfigureAwait(true);
+
         if (!ok)
         {
             ChangePasswordMessage = err ?? "Could not change password.";
@@ -804,6 +1277,7 @@ public partial class SettingsViewModel : ViewModelBase
         ChangeConfirmPassword = string.Empty;
         ChangePasswordMessage = "Password updated. If 2FA is enabled, use your authenticator app for any reset flows.";
         _activityLogger.LogUserAction("Password Changed", "Account password was changed");
+        NotifyPasswordFormState();
     }
 
     /// <summary>
@@ -919,6 +1393,214 @@ public partial class SettingsViewModel : ViewModelBase
 
     private static bool IsSixDigits(string value) =>
         value.Length == 6 && value.All(char.IsDigit);
+
+    // ── Login Management ──────────────────────────────────────────────────────
+
+    [ObservableProperty]
+    private ObservableCollection<LoginSessionRecord> _activeSessions = new();
+
+    [ObservableProperty]
+    private bool _isLoadingSessions;
+
+    [ObservableProperty]
+    private string _loginManagementMessage = string.Empty;
+
+    /// <summary>
+    /// Checks if a session is the current device session.
+    /// Matches by SessionId first (same app launch), then falls back to
+    /// matching by machine name (app was restarted but session still active).
+    /// </summary>
+    public bool IsCurrentSession(LoginSessionRecord session)
+    {
+        // Primary: exact session ID match (same app launch that created the session)
+        if (string.Equals(session.SessionId, MongoSessionService.CurrentSessionId, StringComparison.Ordinal))
+            return true;
+
+        // Fallback: match by machine name — the most recent session from this machine is "current"
+        var machineName = Environment.MachineName;
+        if (!string.Equals(session.DeviceName, machineName, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        // Only consider it current if no other session in the list has an exact SessionId match
+        // AND this is the most recent session from this machine
+        var hasExactMatch = ActiveSessions.Any(s =>
+            string.Equals(s.SessionId, MongoSessionService.CurrentSessionId, StringComparison.Ordinal));
+        if (hasExactMatch)
+            return false;
+
+        // This machine's most recent session is the current one
+        var mostRecent = ActiveSessions
+            .Where(s => string.Equals(s.DeviceName, machineName, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(s => s.LoginTime)
+            .FirstOrDefault();
+
+        return mostRecent is not null &&
+               string.Equals(mostRecent.SessionId, session.SessionId, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Creates a session record in MongoDB when user logs in.
+    /// Fire-and-forget — never blocks login flow.
+    /// </summary>
+    public async Task CreateLoginSessionAsync(string email, CancellationToken ct = default)
+    {
+        try
+        {
+            await _sessionService.CreateSessionAsync(email, ct).ConfigureAwait(false);
+        }
+        catch { /* Never block login */ }
+    }
+
+    /// <summary>
+    /// Deactivates the current session in MongoDB when user logs out.
+    /// </summary>
+    public async Task DeactivateCurrentSessionAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            await _sessionService.DeactivateCurrentSessionAsync(ct).ConfigureAwait(false);
+        }
+        catch { /* Silent */ }
+    }
+
+    [RelayCommand]
+    private async Task LoadActiveSessionsAsync(CancellationToken ct)
+    {
+        LoginManagementMessage = string.Empty;
+        IsLoadingSessions = true;
+
+        try
+        {
+            _session.Load();
+            var email = _session.Email;
+            if (string.IsNullOrWhiteSpace(email))
+            {
+                email = _setupContext.AdminEmail;
+            }
+
+            if (string.IsNullOrWhiteSpace(email))
+            {
+                LoginManagementMessage = "Sign in to view active sessions.";
+                ActiveSessions.Clear();
+                IsLoadingSessions = false;
+                return;
+            }
+
+            var sessions = await _sessionService.GetActiveSessionsAsync(email, ct).ConfigureAwait(true);
+
+            // If no sessions found, register the current device session automatically
+            if (sessions.Count == 0)
+            {
+                await _sessionService.CreateSessionAsync(email, ct).ConfigureAwait(true);
+                // Re-fetch after creating
+                sessions = await _sessionService.GetActiveSessionsAsync(email, ct).ConfigureAwait(true);
+            }
+
+            ActiveSessions.Clear();
+            
+            if (sessions.Count == 0)
+            {
+                LoginManagementMessage = "Could not load sessions. Check your database connection.";
+            }
+            else
+            {
+                // Claim the current machine's most recent session by updating its SessionId
+                // so that IsCurrentSession() works with exact match going forward
+                var machineName = Environment.MachineName;
+                var mySession = sessions
+                    .Where(s => string.Equals(s.DeviceName, machineName, StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(s => s.LoginTime)
+                    .FirstOrDefault();
+
+                if (mySession is not null &&
+                    !string.Equals(mySession.SessionId, MongoSessionService.CurrentSessionId, StringComparison.Ordinal))
+                {
+                    // Update the session ID in MongoDB to claim it for this app instance
+                    await _sessionService.ClaimSessionAsync(mySession.SessionId, MongoSessionService.CurrentSessionId, ct).ConfigureAwait(true);
+                    mySession.SessionId = MongoSessionService.CurrentSessionId;
+                }
+
+                foreach (var s in sessions)
+                {
+                    ActiveSessions.Add(s);
+                }
+                LoginManagementMessage = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            LoginManagementMessage = $"Error: {ex.Message}";
+            System.Diagnostics.Debug.WriteLine($"LoadActiveSessionsAsync error: {ex}");
+        }
+        finally
+        {
+            IsLoadingSessions = false;
+        }
+    }
+
+    public event EventHandler? CurrentSessionLoggedOut;
+
+    [RelayCommand]
+    private async Task LogoutRemoteSessionAsync(LoginSessionRecord? session, CancellationToken ct)
+    {
+        if (session is null) return;
+
+        LoginManagementMessage = string.Empty;
+        var isCurrent = IsCurrentSession(session);
+        var success = await _sessionService.LogoutSessionAsync(session.SessionId, ct).ConfigureAwait(true);
+
+        if (isCurrent)
+        {
+            ActiveSessions.Remove(session);
+            LoginManagementMessage = $"Logged out from {session.DeviceName}.";
+            _session.Load();
+            var email = _session.Email ?? _setupContext.AdminEmail ?? "unknown";
+            _activityLogger.LogUserAction("Device Logout",
+                $"Logged out session on current device '{session.DeviceName}' ({session.IpAddress})");
+            _activityLogger.LogLogout(email);
+            await _activityLogger.FlushAsync().ConfigureAwait(true);
+            CurrentSessionLoggedOut?.Invoke(this, EventArgs.Empty);
+            return;
+        }
+
+        if (success)
+        {
+            ActiveSessions.Remove(session);
+            LoginManagementMessage = $"Logged out from {session.DeviceName}.";
+            _activityLogger.LogUserAction("Remote Logout",
+                $"Remotely logged out session on '{session.DeviceName}' ({session.IpAddress})");
+            await _activityLogger.FlushAsync().ConfigureAwait(true);
+        }
+        else
+        {
+            LoginManagementMessage = "Could not logout that session. Try again.";
+        }
+    }
+
+    [RelayCommand]
+    private async Task LogoutAllOtherSessionsAsync(CancellationToken ct)
+    {
+        LoginManagementMessage = string.Empty;
+
+        _session.Load();
+        var email = _session.Email ?? _setupContext.AdminEmail;
+        if (string.IsNullOrWhiteSpace(email))
+        {
+            LoginManagementMessage = "Sign in first.";
+            return;
+        }
+
+        var count = await _sessionService.LogoutAllSessionsAsync(email, ct).ConfigureAwait(true);
+        ActiveSessions.Clear();
+        LoginManagementMessage = count > 0
+            ? $"Logged out from all {count} device(s)."
+            : "Logged out from all devices.";
+        _activityLogger.LogUserAction("Logout All Devices",
+            $"Logged out from all active device sessions ({count}) for '{email}'");
+        _activityLogger.LogLogout(email);
+        await _activityLogger.FlushAsync().ConfigureAwait(true);
+        CurrentSessionLoggedOut?.Invoke(this, EventArgs.Empty);
+    }
 
     private static bool IsStrongPassword(string password)
     {
@@ -1050,20 +1732,23 @@ public partial class SettingsViewModel : ViewModelBase
     {
         try
         {
-            foreach (var path in SetupPaths.SetupStateCandidatePaths)
+            SetupPaths.MigrateToCanonicalSetupStateIfNeeded();
+            var path = SetupPaths.GetAuthoritativeSetupStatePath();
+            if (!File.Exists(path))
             {
-                if (!File.Exists(path))
-                    continue;
+                return null;
+            }
 
-                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
-                var root = doc.RootElement;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+            var root = doc.RootElement;
 
-                if (root.TryGetProperty("adminEmail", out var ae) &&
-                    ae.ValueKind == System.Text.Json.JsonValueKind.String)
+            if (root.TryGetProperty("adminEmail", out var ae) &&
+                ae.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                var email = ae.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(email))
                 {
-                    var email = ae.GetString()?.Trim();
-                    if (!string.IsNullOrWhiteSpace(email))
-                        return email;
+                    return email;
                 }
             }
         }

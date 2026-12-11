@@ -5,16 +5,32 @@ using System.Collections.ObjectModel;
 
 namespace PartFinder.ViewModels;
 
-public partial class AuditViewModel : ViewModelBase
+public partial class AuditViewModel : PaginatedViewModelBase
 {
     private readonly MongoAuditService _auditService;
+    private readonly ICurrentUserAccessService _access;
+    private readonly List<AuditLogEntry> _filteredLogs = [];
 
-    public AuditViewModel(MongoAuditService auditService)
+    public AuditViewModel(MongoAuditService auditService, ICurrentUserAccessService access)
     {
         _auditService = auditService;
+        _access = access;
     }
 
     public ObservableCollection<AuditLogEntry> AuditLogs { get; } = [];
+
+    /// <summary>Only org creator can delete audit logs.</summary>
+    public bool CanDeleteLogs => _access.Capabilities.CanAccessUserManagement;
+
+    public bool CanViewAllAuditHistory => _access.CanViewAllAuditHistory;
+
+    public bool ShowUserFilter => CanViewAllAuditHistory;
+
+    public string PageDescription => CanViewAllAuditHistory
+        ? "Complete audit trail of all inventory changes, user actions, and system events for compliance and traceability."
+        : "Your activity history: inventory changes and actions performed under your account.";
+
+    private string? _scopedUserEmail;
 
     [ObservableProperty] private bool _isLoading;
     [ObservableProperty] private string _statusMessage = string.Empty;
@@ -23,18 +39,143 @@ public partial class AuditViewModel : ViewModelBase
     [ObservableProperty] private int _userActionCount;
     [ObservableProperty] private int _systemEventCount;
 
+    private readonly List<AuditLogEntry> _allLogs = new();
+
+    [ObservableProperty] private string _searchText = string.Empty;
+    [ObservableProperty] private string _selectedEventType = "All Events";
+    [ObservableProperty] private string _selectedUser = "All Users";
+    [ObservableProperty] private string _selectedDateRange = "All time";
+
+    public ObservableCollection<string> AvailableUsers { get; } = new() { "All Users" };
+
+    partial void OnSearchTextChanged(string value)
+    {
+        ResetPaginationPage();
+        ApplyFilters();
+    }
+
+    partial void OnSelectedEventTypeChanged(string value)
+    {
+        ResetPaginationPage();
+        ApplyFilters();
+    }
+
+    partial void OnSelectedUserChanged(string value)
+    {
+        ResetPaginationPage();
+        ApplyFilters();
+    }
+
+    partial void OnSelectedDateRangeChanged(string value)
+    {
+        ResetPaginationPage();
+        ApplyFilters();
+    }
+
+    protected override void OnPaginationRefreshRequested() =>
+        RefreshPage(AuditLogs, _filteredLogs);
+
+    private void ApplyFilters()
+    {
+        var filtered = _allLogs.AsEnumerable();
+
+        if (!string.IsNullOrWhiteSpace(SearchText))
+        {
+            var lowerSearch = SearchText.ToLowerInvariant();
+            filtered = filtered.Where(x => 
+                x.Action.ToLowerInvariant().Contains(lowerSearch) ||
+                x.Details.ToLowerInvariant().Contains(lowerSearch) ||
+                x.User.ToLowerInvariant().Contains(lowerSearch));
+        }
+
+        if (SelectedEventType != "All Events" && !string.IsNullOrWhiteSpace(SelectedEventType))
+        {
+            var matchType = SelectedEventType switch
+            {
+                "Stock Changes" => "Stock Change",
+                "User Actions" => "User Action",
+                "System Events" => "System Event",
+                "Templates" => "Template",
+                "Alerts" => "Alert",
+                _ => SelectedEventType
+            };
+            filtered = filtered.Where(x => x.EventType == matchType);
+        }
+
+        if (!CanViewAllAuditHistory && !string.IsNullOrWhiteSpace(_scopedUserEmail))
+        {
+            filtered = filtered.Where(x =>
+                string.Equals(x.User, _scopedUserEmail, StringComparison.OrdinalIgnoreCase));
+        }
+        else if (SelectedUser != "All Users" && !string.IsNullOrWhiteSpace(SelectedUser))
+        {
+            filtered = filtered.Where(x => x.User == SelectedUser);
+        }
+
+        if (SelectedDateRange != "All time" && !string.IsNullOrWhiteSpace(SelectedDateRange))
+        {
+            var cutoff = DateTime.UtcNow;
+            if (SelectedDateRange == "Today") cutoff = cutoff.Date;
+            else if (SelectedDateRange == "Last 7 days") cutoff = cutoff.AddDays(-7);
+            else if (SelectedDateRange == "Last 30 days") cutoff = cutoff.AddDays(-30);
+            
+            if (SelectedDateRange != "All time")
+            {
+                filtered = filtered.Where(x => x.Timestamp >= cutoff);
+            }
+        }
+
+        _filteredLogs.Clear();
+        foreach (var item in filtered)
+        {
+            _filteredLogs.Add(item);
+        }
+
+        CommitFilterPage(_filteredLogs, AuditLogs);
+    }
+
     public async Task LoadAuditLogsAsync(CancellationToken cancellationToken = default)
     {
         IsLoading = true;
         StatusMessage = string.Empty;
         try
         {
-            var docs = await _auditService.GetRecentAsync(200, cancellationToken).ConfigureAwait(true);
+            await _access.RefreshAsync(cancellationToken).ConfigureAwait(true);
+            OnPropertyChanged(nameof(CanViewAllAuditHistory));
+            OnPropertyChanged(nameof(ShowUserFilter));
+            OnPropertyChanged(nameof(CanDeleteLogs));
+            OnPropertyChanged(nameof(PageDescription));
 
-            AuditLogs.Clear();
+            _scopedUserEmail = _access.GetCurrentUserEmail()?.Trim();
+            string? restrictUser = null;
+            if (!CanViewAllAuditHistory)
+            {
+                if (string.IsNullOrWhiteSpace(_scopedUserEmail))
+                {
+                    _allLogs.Clear();
+                    TotalEvents = 0;
+                    StockChangeCount = 0;
+                    UserActionCount = 0;
+                    SystemEventCount = 0;
+                    AvailableUsers.Clear();
+                    AvailableUsers.Add("All Users");
+                    StatusMessage = "Sign in to view your activity history.";
+                    ApplyFilters();
+                    return;
+                }
+
+                restrictUser = _scopedUserEmail;
+            }
+
+            var docs = await _auditService
+                .GetRecentAsync(200, restrictUser, cancellationToken)
+                .ConfigureAwait(true);
+
+            _allLogs.Clear();
             StockChangeCount = 0;
             UserActionCount = 0;
             SystemEventCount = 0;
+            var users = new HashSet<string>();
 
             foreach (var doc in docs)
             {
@@ -42,7 +183,7 @@ public partial class AuditViewModel : ViewModelBase
                 else if (doc.EventType == "User Action") UserActionCount++;
                 else SystemEventCount++;
 
-                AuditLogs.Add(new AuditLogEntry
+                var entry = new AuditLogEntry
                 {
                     EventId = doc.MongoId.ToString(),
                     EventType = string.IsNullOrWhiteSpace(doc.EventType) ? "System Event" : doc.EventType,
@@ -54,13 +195,36 @@ public partial class AuditViewModel : ViewModelBase
                     SessionId = doc.SessionId,
                     FormattedDate = doc.Timestamp.ToLocalTime().ToString("dd MMM yyyy"),
                     FormattedTime = doc.Timestamp.ToLocalTime().ToString("HH:mm:ss"),
-                });
+                };
+                _allLogs.Add(entry);
+                users.Add(entry.User);
             }
 
-            TotalEvents = AuditLogs.Count;
+            AvailableUsers.Clear();
+            if (CanViewAllAuditHistory)
+            {
+                AvailableUsers.Add("All Users");
+                foreach (var u in users.OrderBy(x => x))
+                {
+                    AvailableUsers.Add(u);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(_scopedUserEmail))
+            {
+                SelectedUser = _scopedUserEmail;
+                AvailableUsers.Add(_scopedUserEmail);
+            }
+
+            TotalEvents = _allLogs.Count;
             StatusMessage = TotalEvents == 0
-                ? "No audit events yet. Events will appear here as users interact with the system."
-                : $"{TotalEvents} events loaded";
+                ? CanViewAllAuditHistory
+                    ? "No audit events yet. Events will appear here as users interact with the system."
+                    : "No activity recorded for your account yet."
+                : CanViewAllAuditHistory
+                    ? $"{TotalEvents} events loaded"
+                    : $"{TotalEvents} of your events loaded";
+                
+            ApplyFilters();
         }
         catch (Exception ex)
         {
@@ -74,6 +238,21 @@ public partial class AuditViewModel : ViewModelBase
 
     [RelayCommand]
     private async Task RefreshAsync() => await LoadAuditLogsAsync();
+
+    [RelayCommand]
+    private async Task DeleteAllLogsAsync()
+    {
+        await _auditService.DeleteAllAsync().ConfigureAwait(true);
+        await LoadAuditLogsAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    private async Task DeleteSelectedLogsAsync(IReadOnlyList<string> ids)
+    {
+        if (ids.Count == 0) return;
+        await _auditService.DeleteByIdsAsync(ids).ConfigureAwait(true);
+        await LoadAuditLogsAsync().ConfigureAwait(true);
+    }
 }
 
 public sealed class AuditLogEntry
@@ -88,6 +267,8 @@ public sealed class AuditLogEntry
     public required string SessionId { get; init; }
     public string FormattedDate { get; init; } = string.Empty;
     public string FormattedTime { get; init; } = string.Empty;
+
+    public bool IsSelected { get; set; }
 
     public string EventTypeColor => EventType switch
     {

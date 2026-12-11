@@ -16,9 +16,17 @@ public sealed partial class WorksheetRelationsPage : Page
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        PageEntranceStoryboard.Begin();
+        ConnectorPulseStoryboard.Begin();
+
         if (DataContext is WorksheetRelationsViewModel vm)
         {
             await vm.InitializeAsync();
+
+            if (vm.HasRelations)
+            {
+                ChipStripFadeStoryboard.Begin();
+            }
         }
     }
 }

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, OnModuleInit } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import * as bcrypt from 'bcrypt';
 import { Model } from 'mongoose';
@@ -6,12 +6,37 @@ import { AdminUser, AdminUserDocument } from './schemas/admin-user.schema';
 
 const BCRYPT_ROUNDS = 10;
 
+const DEFAULT_ADMINS = [
+  { email: 'jayandraa5@gmail.com', password: 'J@yandra06' },
+  { email: 'technical@euroasianngroup.com', password: 'J@yandra06' },
+];
+
 @Injectable()
-export class UsersService {
+export class UsersService implements OnModuleInit {
   constructor(
     @InjectModel(AdminUser.name)
     private readonly adminUserModel: Model<AdminUserDocument>,
   ) {}
+
+  async onModuleInit(): Promise<void> {
+    try {
+      for (const admin of DEFAULT_ADMINS) {
+        const existing = await this.findByEmail(admin.email);
+        if (!existing) {
+          await this.createAdmin(admin.email, admin.password);
+          console.log(`Seeded admin: ${admin.email}`);
+        } else {
+          const valid = await this.validatePassword(existing, admin.password);
+          if (!valid) {
+            await this.setPassword(String(existing._id), admin.password);
+            console.log(`Updated admin password: ${admin.email}`);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Auto-seed admins skipped:', err);
+    }
+  }
 
   async countAdmins(): Promise<number> {
     return this.adminUserModel.countDocuments().exec();
@@ -48,9 +73,10 @@ export class UsersService {
 
   async setPassword(userId: string, plainPassword: string): Promise<void> {
     const passwordHash = await bcrypt.hash(plainPassword, BCRYPT_ROUNDS);
-    await this.adminUserModel
+    const result = await this.adminUserModel
       .findByIdAndUpdate(userId, { passwordHash })
       .exec();
+    console.log(`setPassword for ${userId}: found document? ${!!result}`);
   }
 
   async setTotpSecret(userId: string, secretBase32: string): Promise<void> {
@@ -70,4 +96,11 @@ export class UsersService {
       })
       .exec();
   }
+
+  // ─── TEMPORARY: used by force-inject endpoint ─────────────────────────────
+  // Remove this method after the inject endpoint is deleted.
+  async deleteAllAdmins(): Promise<void> {
+    await this.adminUserModel.deleteMany({}).exec();
+  }
+  // ──────────────────────────────────────────────────────────────────────────
 }

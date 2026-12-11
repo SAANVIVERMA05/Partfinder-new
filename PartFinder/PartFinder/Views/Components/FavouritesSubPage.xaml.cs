@@ -17,28 +17,27 @@ namespace PartFinder.Views.Components;
 
 public sealed partial class FavouritesSubPage : UserControl
 {
-    private FavouritesViewModel? _vm;
+    private readonly FavouritesViewModel _vm;
     private TemplatesViewModel? _templatesVm;
     private readonly List<Border> _cardElements = new();
 
-    // Card sizing for carousel effect — scaled down to fit standard screens
-    private const double CENTER_CARD_WIDTH = 260.0;
-    private const double CENTER_CARD_HEIGHT = 380.0;
-    private const double ADJACENT_CARD_WIDTH = 200.0;
-    private const double ADJACENT_CARD_HEIGHT = 300.0;
-    private const double OUTER_CARD_WIDTH = 140.0;
-    private const double OUTER_CARD_HEIGHT = 220.0;
-    private const double FAR_OUTER_CARD_WIDTH = 90.0;
-    private const double FAR_OUTER_CARD_HEIGHT = 150.0;
+    // Per-card column scroll offset (0 = first 4 cols visible)
+    private readonly Dictionary<Border, int> _cardColOffset = new();
+
+    // Peek width: how much of a side card is visible on each edge
+    // Center card fills the rest: canvasWidth - 2 * PEEK_WIDTH
+    private const double PEEK_WIDTH_MIN = 60.0;
+    private const double PEEK_WIDTH_MAX = 130.0;
+    private const double PEEK_WIDTH_RATIO = 0.13; // 13 % of canvas width
 
     // Theme colors — pulled from Colors.xaml
-    private static readonly Color _cardBg = Color.FromArgb(255, 17, 26, 38);         // #111A26
-    private static readonly Color _elevatedBg = Color.FromArgb(255, 23, 35, 52);     // #172334
-    private static readonly Color _accentPrimary = Color.FromArgb(255, 31, 122, 224); // #1F7AE0
-    private static readonly Color _borderDefault = Color.FromArgb(255, 42, 61, 88);  // #2A3D58
-    private static readonly Color _textPrimary = Color.FromArgb(255, 234, 242, 255);  // #EAF2FF
-    private static readonly Color _textSecondary = Color.FromArgb(255, 170, 184, 202);// #AAB8CA
-    private static readonly Color _textTertiary = Color.FromArgb(255, 123, 141, 168); // #7B8DA8
+    private static readonly Color _cardBg = Color.FromArgb(224, 20, 29, 42);
+    private static readonly Color _elevatedBg = Color.FromArgb(236, 26, 38, 55);
+    private static readonly Color _accentPrimary = Color.FromArgb(255, 94, 162, 255);
+    private static readonly Color _borderDefault = Color.FromArgb(176, 104, 132, 168);
+    private static readonly Color _textPrimary = Color.FromArgb(255, 244, 248, 255);
+    private static readonly Color _textSecondary = Color.FromArgb(255, 196, 208, 223);
+    private static readonly Color _textTertiary = Color.FromArgb(255, 147, 166, 192);
 
     // Accent gradient colors for card decorative elements
     private static readonly Color _accentCyan = Color.FromArgb(255, 56, 189, 248);    // cyan glow
@@ -47,10 +46,13 @@ public sealed partial class FavouritesSubPage : UserControl
 
     // Raised when the user clicks "Back to Templates"
     public event EventHandler? BackRequested;
+    public event EventHandler<string>? TemplateEditRequested;
 
     public FavouritesSubPage()
     {
         InitializeComponent();
+        _vm = App.Services.GetRequiredService<FavouritesViewModel>();
+        DataContext = _vm;
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }
@@ -61,13 +63,12 @@ public sealed partial class FavouritesSubPage : UserControl
     {
         _templatesVm = templatesVm;
 
-        _vm = App.Services.GetRequiredService<FavouritesViewModel>();
-        DataContext = _vm;
-
         _vm.PropertyChanged -= OnVmPropertyChanged; // Avoid duplicates
         _vm.PropertyChanged += OnVmPropertyChanged;
         _vm.EditTemplateRequested -= OnEditTemplateRequested;
         _vm.EditTemplateRequested += OnEditTemplateRequested;
+        _vm.FavouriteTemplates.CollectionChanged -= OnFavouriteTemplatesCollectionChanged;
+        _vm.FavouriteTemplates.CollectionChanged += OnFavouriteTemplatesCollectionChanged;
 
         await _vm.LoadAsync(templatesVm.Templates).ConfigureAwait(true);
 
@@ -107,11 +108,12 @@ public sealed partial class FavouritesSubPage : UserControl
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        // View model is assigned in ShowAsync, so we just setup UI events here
-
-
-        // Update layout when canvas size changes
-        CarouselCanvas.SizeChanged += (s, e) => UpdateCarouselLayout(animate: false);
+        // Update layout and clip when canvas size changes
+        CarouselCanvas.SizeChanged += (s, args) =>
+        {
+            CarouselClip.Rect = new Windows.Foundation.Rect(0, 0, args.NewSize.Width, args.NewSize.Height);
+            UpdateCarouselLayout(animate: false);
+        };
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
@@ -120,6 +122,7 @@ public sealed partial class FavouritesSubPage : UserControl
         {
             _vm.PropertyChanged -= OnVmPropertyChanged;
             _vm.EditTemplateRequested -= OnEditTemplateRequested;
+            _vm.FavouriteTemplates.CollectionChanged -= OnFavouriteTemplatesCollectionChanged;
         }
     }
 
@@ -129,11 +132,13 @@ public sealed partial class FavouritesSubPage : UserControl
         {
             UpdateCarouselLayout(animate: true);
         }
-        else if (e.PropertyName == nameof(FavouritesViewModel.FavouriteTemplates))
-        {
-            BuildCarouselCards();
-            UpdateCarouselLayout(animate: false);
-        }
+    }
+
+    private void OnFavouriteTemplatesCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
+    {
+        // Rebuild carousel smoothly whenever a card is added or removed
+        BuildCarouselCards();
+        UpdateCarouselLayout(animate: true);
     }
 
     // ── Carousel Building ─────────────────────────────────────────────────────
@@ -145,175 +150,268 @@ public sealed partial class FavouritesSubPage : UserControl
 
         CarouselCanvas.Children.Clear();
         _cardElements.Clear();
+        _cardColOffset.Clear();
 
         for (int i = 0; i < _vm.FavouriteTemplates.Count; i++)
         {
             var template = _vm.FavouriteTemplates[i];
             var card = CreateTemplateCard(template, i + 1);
             _cardElements.Add(card);
+            _cardColOffset[card] = 0;
             CarouselCanvas.Children.Add(card);
         }
     }
 
     private Border CreateTemplateCard(FavouriteCardViewModel template, int number)
     {
-        // Get accent color for this card based on position
         var (accentColor, accentColorAlt) = GetCardAccentColors(number);
 
-        // ── Outer glow border (the glowing neon effect) ──
         var card = new Border
         {
-            Width = CENTER_CARD_WIDTH,
-            Height = CENTER_CARD_HEIGHT,
-            CornerRadius = new CornerRadius(20),
+            Width = 300,   // initial width, overridden in UpdateCarouselLayout
+            Height = 400,  // initial height, overridden in UpdateCarouselLayout
+            CornerRadius = new CornerRadius(24),
             Background = new SolidColorBrush(_cardBg),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(100, _borderDefault.R, _borderDefault.G, _borderDefault.B)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(140, _borderDefault.R, _borderDefault.G, _borderDefault.B)),
             BorderThickness = new Thickness(1.5),
             Tag = template,
             Padding = new Thickness(0),
             Translation = new System.Numerics.Vector3(0, 0, 32),
         };
-
-        // Add ThemeShadow for depth
         card.Shadow = new ThemeShadow();
 
         var mainGrid = new Grid();
-        mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });         // top: name
+        mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // mid: fields preview
+        mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });         // bottom: buttons
 
-        // ── Glassmorphism top edge highlight ──
+        // ── Glassmorphism top edge ──
         var glassEdge = new Border
         {
-            CornerRadius = new CornerRadius(20, 20, 0, 0),
+            CornerRadius = new CornerRadius(24, 24, 0, 0),
             Height = 1,
             VerticalAlignment = VerticalAlignment.Top,
             IsHitTestVisible = false,
-            Opacity = 0.08,
+            Opacity = 0.16,
             Background = new SolidColorBrush(Microsoft.UI.Colors.White),
             Margin = new Thickness(1, 0, 1, 0),
         };
         mainGrid.Children.Add(glassEdge);
 
-        // ── Top Section: Icon & Title label ──
-        var topSection = new StackPanel
+        // ── Row 0: centered title + top-right actions ──
+        var topSection = new Grid
         {
             Name = "TopSection",
-            Spacing = 16,
+            Margin = new Thickness(20, 24, 20, 0),
+        };
+        topSection.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+        topSection.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topSection.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+
+        var titleStack = new StackPanel
+        {
+            Name = "TitleStack",
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 40, 0, 0),
         };
-
-        // Add a nice icon based on template
-        var icon = new FontIcon
+        titleStack.Children.Add(new FontIcon
         {
-            Glyph = GetIconForTemplate(number),
-            FontSize = 48,
+            Glyph = "\uE8A5",
+            FontSize = 20,
             Foreground = new SolidColorBrush(accentColor),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        };
-        topSection.Children.Add(icon);
-
-        var titleLabel = new TextBlock
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        titleStack.Children.Add(new TextBlock
         {
             Text = template.Name,
-            FontSize = 20, // Larger font
+            FontSize = 15,
             FontWeight = Microsoft.UI.Text.FontWeights.Bold,
-            Foreground = new SolidColorBrush(Color.FromArgb(255, 135, 206, 250)), // Light Blue (LightSkyBlue)
-            HorizontalAlignment = HorizontalAlignment.Center,
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxLines = 2,
+            Foreground = new SolidColorBrush(_textPrimary),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxWidth = 220,
+        });
+        Grid.SetColumn(titleStack, 1);
+        topSection.Children.Add(titleStack);
+
+        var topActions = new StackPanel
+        {
+            Name = "ButtonStack",
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
         };
-        topSection.Children.Add(titleLabel);
+
+        var editBtn = new Button
+        {
+            Width = 34,
+            Height = 34,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Color.FromArgb(28, _accentPrimary.R, _accentPrimary.G, _accentPrimary.B)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(120, _accentPrimary.R, _accentPrimary.G, _accentPrimary.B)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Tag = template,
+            Content = new FontIcon
+            {
+                Glyph = "\uE70F",
+                FontSize = 14,
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            },
+        };
+        ToolTipService.SetToolTip(editBtn, "Edit template");
+        editBtn.Click += OnCardEditClick;
+
+        var unstarBtn = new Button
+        {
+            Width = 34,
+            Height = 34,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Color.FromArgb(10, 255, 193, 7)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(180, 255, 193, 7)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Tag = template,
+            Content = new FontIcon
+            {
+                Glyph = "\uE735",
+                FontSize = 14,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 193, 7)),
+            },
+        };
+        ToolTipService.SetToolTip(unstarBtn, "Remove from favourites");
+        unstarBtn.Click += OnCardUnstarClick;
+
+        topActions.Children.Add(editBtn);
+        topActions.Children.Add(unstarBtn);
+        Grid.SetColumn(topActions, 2);
+        topSection.Children.Add(topActions);
 
         Grid.SetRow(topSection, 0);
         mainGrid.Children.Add(topSection);
 
-        // ── Center Content: Empty (pushes bottom to end) ──
-        var centerContent = new Grid();
-        Grid.SetRow(centerContent, 1);
-        mainGrid.Children.Add(centerContent);
-
-        // ── Bottom Section: Field count + Action buttons ──
-        var bottomSection = new StackPanel
+        // ── Row 1: Unified table — headers + data in one Grid ──
+        var fieldsSection = new Grid
         {
-            Name = "BottomSection",
-            Spacing = 14,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 0, 0, 24),
+            Name = "FieldsSection",
+            Margin = new Thickness(16, 16, 16, 0),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Visibility = Visibility.Collapsed,
         };
 
-        // Field count label
+        var fields = template.Template.Fields
+            .OrderBy(f => f.DisplayOrder)
+            .ToList();
+
+        int visibleCols = Math.Min(fields.Count, 4);
+
+        // Build one unified table grid — all rows, scroll handles overflow
+        var tableGrid = BuildTableGrid(fields, 0, accentColor, template.Records, template.Records.Count);
+
+        // Clipped container for slide animation
+        var headersClip = new Border
+        {
+            Name = "HeadersClip",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+        };
+        headersClip.SizeChanged += (s, _) =>
+        {
+            if (s is Border b && b.ActualWidth > 0 && b.ActualHeight > 0)
+                b.Clip = new RectangleGeometry
+                    { Rect = new Windows.Foundation.Rect(0, 0, b.ActualWidth, b.ActualHeight + 4) };
+        };
+        headersClip.Child = WrapUnifiedTableScroll(tableGrid);
+        fieldsSection.Children.Add(headersClip);
+
+        Grid.SetRow(fieldsSection, 1);
+        mainGrid.Children.Add(fieldsSection);
+
+        // ── Row 2: Bottom — [<]  [field count]  [>] ──
+        var bottomGrid = new Grid
+        {
+            Name = "BottomSection",
+            Margin = new Thickness(16, 0, 16, 28),
+        };
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });   // col 0: [<]
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); // col 1: center
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });   // col 2: [>]
+
+        // Field count label + buttons stacked in center column
+        var centerStack = new StackPanel
+        {
+            Spacing = 10,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
         var fieldText = new TextBlock
         {
             Text = template.FieldCountLabel,
-            FontSize = 13,
+            FontSize = 14,
             Foreground = new SolidColorBrush(_textTertiary),
             HorizontalAlignment = HorizontalAlignment.Center,
             CharacterSpacing = 20,
         };
-        bottomSection.Children.Add(fieldText);
+        centerStack.Children.Add(fieldText);
 
-        // ── Action Buttons (shown/hidden based on center selection) ──
-        // We will toggle visibility of this entire stack in UpdateCarouselLayout
-        var buttonStack = new StackPanel
-        {
-            Name = "ButtonStack",
-            Orientation = Orientation.Horizontal,
-            Spacing = 10,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Visibility = Visibility.Collapsed, // Initially hidden
-        };
+        Grid.SetColumn(centerStack, 1);
+        bottomGrid.Children.Add(centerStack);
 
-        // Edit button — accent-filled
-        var editBtn = new Button
+        // ── Col-nav arrows (only when fields > 4) ──
+        bool hasMoreCols = fields.Count > 4;
+
+        var colPrevBtn = new Button
         {
-            Width = 100,
-            Height = 38,
-            Background = new SolidColorBrush(_accentPrimary),
+            Name = "ColPrevBtn",
+            Width = 32, Height = 32, Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(16),
+            Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
             BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(10),
-            Tag = template,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 0),
+            Visibility = hasMoreCols ? Visibility.Visible : Visibility.Collapsed,
+            IsEnabled = false, // offset=0 at start, can't go back
         };
-        editBtn.Click += OnCardEditClick;
-        var editContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        editContent.Children.Add(new FontIcon { Glyph = "\uE70F", FontSize = 14, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White) });
-        editContent.Children.Add(new TextBlock { Text = "Edit", FontSize = 14, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        editBtn.Content = editContent;
+        colPrevBtn.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
+        colPrevBtn.Resources["ButtonBackgroundPressed"]     = new SolidColorBrush(Color.FromArgb(100, 255, 255, 255));
+        colPrevBtn.Content = new FontIcon { Glyph = "\uE76B", FontSize = 14, Foreground = new SolidColorBrush(_textPrimary) };
+        Grid.SetColumn(colPrevBtn, 0);
+        bottomGrid.Children.Add(colPrevBtn);
 
-        // Unstar button — golden outlined
-        var unstarBtn = new Button
+        var colNextBtn = new Button
         {
-            Width = 100,
-            Height = 38,
-            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(255, 255, 193, 7)), // Golden border
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Tag = template,
+            Name = "ColNextBtn",
+            Width = 32, Height = 32, Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(16),
+            Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+            BorderThickness = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 0),
+            Visibility = hasMoreCols ? Visibility.Visible : Visibility.Collapsed,
+            IsEnabled = hasMoreCols, // can go forward if more cols
         };
-        unstarBtn.Click += OnCardUnstarClick;
-        var unstarContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        unstarContent.Children.Add(new FontIcon { Glyph = "\uE735", FontSize = 14, Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 193, 7)) }); // Filled star
-        unstarContent.Children.Add(new TextBlock { Text = "Unstar", FontSize = 14, Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 193, 7)), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-        unstarBtn.Content = unstarContent;
+        colNextBtn.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Color.FromArgb(70, 255, 255, 255));
+        colNextBtn.Resources["ButtonBackgroundPressed"]     = new SolidColorBrush(Color.FromArgb(100, 255, 255, 255));
+        colNextBtn.Content = new FontIcon { Glyph = "\uE76C", FontSize = 14, Foreground = new SolidColorBrush(_textPrimary) };
+        Grid.SetColumn(colNextBtn, 2);
+        bottomGrid.Children.Add(colNextBtn);
 
-        buttonStack.Children.Add(editBtn);
-        buttonStack.Children.Add(unstarBtn);
-        bottomSection.Children.Add(buttonStack);
+        // Wire up col-nav click handlers
+        colPrevBtn.Click += (_, _) => ShiftCardColumns(card, fields, accentColor, headersClip, colPrevBtn, colNextBtn, -1, template.Records, template.Records.Count);
+        colNextBtn.Click += (_, _) => ShiftCardColumns(card, fields, accentColor, headersClip, colPrevBtn, colNextBtn, +1, template.Records, template.Records.Count);
 
-        Grid.SetRow(bottomSection, 2);
-        mainGrid.Children.Add(bottomSection);
+        Grid.SetRow(bottomGrid, 2);
+        mainGrid.Children.Add(bottomGrid);
 
         card.Child = mainGrid;
-
-        // Click handler for card selection
         card.Tapped += OnCardTapped;
-
         return card;
     }
 
@@ -332,6 +430,297 @@ public sealed partial class FavouritesSubPage : UserControl
             3 => (_accentPink, _accentPurple),
             _ => (_accentPrimary, _accentCyan),
         };
+    }
+
+    // ── Column-scroll helpers ─────────────────────────────────────────────────
+
+    /// <summary>Builds a 4-column headers Grid starting at <paramref name="offset"/>.</summary>
+    private Grid BuildHeadersGrid(List<TemplateFieldDefinition> fields, int offset, Color accent)
+    {
+        int visibleCols = Math.Min(fields.Count - offset, 4);
+        var grid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+        for (int c = 0; c < visibleCols; c++)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        for (int fi = 0; fi < visibleCols; fi++)
+        {
+            var field = fields[offset + fi];
+            var typeIcon = field.Type switch
+            {
+                Models.TemplateFieldType.Text       => "\uE8D2", // Document — text content
+                Models.TemplateFieldType.Number     => "\uE8EF", // # Symbol — whole number
+                Models.TemplateFieldType.Decimal    => "\uEB50", // Decimal point — decimal values
+                Models.TemplateFieldType.Date       => "\uE787", // Calendar — date picker
+                Models.TemplateFieldType.Dropdown   => "\uE8B5", // List — dropdown selection
+                Models.TemplateFieldType.Boolean    => "\uE73E", // Checkmark — true/false
+                Models.TemplateFieldType.RecordLink => "\uE71B", // Link — record reference
+                _                                   => "\uE8D2",
+            };
+
+            var cell = new Border
+            {
+                Background      = new SolidColorBrush(Color.FromArgb(40, accent.R, accent.G, accent.B)),
+                BorderBrush     = new SolidColorBrush(Color.FromArgb(100, accent.R, accent.G, accent.B)),
+                BorderThickness = new Thickness(1),
+                CornerRadius    = new CornerRadius(6),
+                Padding         = new Thickness(6, 10, 6, 10),
+                Margin          = new Thickness(fi == 0 ? 0 : 3, 0, fi == visibleCols - 1 ? 0 : 3, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            var content = new StackPanel { Spacing = 3, HorizontalAlignment = HorizontalAlignment.Center };
+            content.Children.Add(new FontIcon { Glyph = typeIcon, FontSize = 13, Foreground = new SolidColorBrush(accent), HorizontalAlignment = HorizontalAlignment.Center });
+            content.Children.Add(new TextBlock
+            {
+                Text = field.Label, FontSize = 11,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(_textPrimary),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap, MaxLines = 2,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            });
+            cell.Child = content;
+            Grid.SetColumn(cell, fi);
+            grid.Children.Add(cell);
+        }
+        return grid;
+    }
+
+    private Grid BuildTableGrid(
+        List<TemplateFieldDefinition> fields,
+        int offset,
+        Color accent,
+        IReadOnlyList<MasterDataRowRecord> records,
+        int maxRows)
+    {
+        int visibleCols = Math.Min(fields.Count - offset, 4);
+
+        // One column per field — each column is a self-contained bordered box
+        var grid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch, ColumnSpacing = 8 };
+        for (int c = 0; c < visibleCols; c++)
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        for (int fi = 0; fi < visibleCols; fi++)
+        {
+            var field = fields[offset + fi];
+
+            // Outer column border — wraps header + all data for this column
+            var colBorder = new Border
+            {
+                BorderBrush     = new SolidColorBrush(Color.FromArgb(80, accent.R, accent.G, accent.B)),
+                BorderThickness = new Thickness(1),
+                CornerRadius    = new CornerRadius(8),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+
+            var colStack = new StackPanel { Spacing = 0 };
+
+            // ── Fixed header ──
+            var headerCell = new Border
+            {
+                Background  = new SolidColorBrush(Color.FromArgb(50, accent.R, accent.G, accent.B)),
+                Padding     = new Thickness(6, 12, 6, 12),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+
+            var typeIcon = field.Type switch
+            {
+                Models.TemplateFieldType.Text       => "\uE8D2", // Document/Text
+                Models.TemplateFieldType.Number     => "\uE8EF", // Number symbol
+                Models.TemplateFieldType.Decimal    => "\uEB50", // Decimal
+                Models.TemplateFieldType.Date       => "\uE787", // Calendar
+                Models.TemplateFieldType.Dropdown   => "\uE8FD", // List
+                Models.TemplateFieldType.Boolean    => "\uE73E", // Checkmark
+                Models.TemplateFieldType.RecordLink => "\uE71B", // Link
+                _                                   => "\uE8D2",
+            };
+
+            // Icon + label — icon left, text centered, spacer right for true centering
+            var headerContent = new Grid
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            headerContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            headerContent.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var iconEl = new FontIcon
+            {
+                Glyph = typeIcon, FontSize = 14,
+                Foreground = new SolidColorBrush(accent),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(2, 0, 6, 0),
+            };
+            Grid.SetColumn(iconEl, 0);
+            headerContent.Children.Add(iconEl);
+
+            var labelEl = new TextBlock
+            {
+                Text = field.Label.ToUpperInvariant(),
+                FontSize = 12,
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 255, 255)),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+            };
+            Grid.SetColumn(labelEl, 1);
+            headerContent.Children.Add(labelEl);
+
+            var spacer = new Border { Width = 22 };
+            Grid.SetColumn(spacer, 2);
+            headerContent.Children.Add(spacer);
+
+            headerCell.Child = headerContent;
+            colStack.Children.Add(headerCell);
+
+            // Divider below header
+            colStack.Children.Add(new Border
+            {
+                Height     = 1,
+                Background = new SolidColorBrush(Color.FromArgb(80, accent.R, accent.G, accent.B)),
+            });
+
+            // ── Scrollable data rows ──
+            var dataStack = new StackPanel { Spacing = 0 };
+
+            for (int ri = 0; ri < records.Count; ri++)
+            {
+                if (ri > 0)
+                    dataStack.Children.Add(new Border
+                    {
+                        Height     = 1,
+                        Background = new SolidColorBrush(Color.FromArgb(20, 255, 255, 255)),
+                    });
+
+                var record = records[ri];
+                record.Values.TryGetValue(field.Key, out var cellValue);
+
+                dataStack.Children.Add(new Border
+                {
+                    Background  = new SolidColorBrush(Color.FromArgb(ri % 2 == 0 ? (byte)10 : (byte)4, 255, 255, 255)),
+                    Padding     = new Thickness(6, 7, 6, 7),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Child = new TextBlock
+                    {
+                        Text = string.IsNullOrWhiteSpace(cellValue) ? "—" : cellValue,
+                        FontSize = 11,
+                        Foreground = new SolidColorBrush(Color.FromArgb(180, 255, 255, 255)),
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        TextAlignment = TextAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        MaxLines = 1,
+                    },
+                });
+            }
+
+            colStack.Children.Add(dataStack);
+
+            colBorder.Child = colStack;
+            Grid.SetColumn(colBorder, fi);
+            grid.Children.Add(colBorder);
+        }
+
+        return grid;
+    }
+
+    private static ScrollViewer WrapUnifiedTableScroll(Grid tableGrid) =>
+        new()
+        {
+            Content = tableGrid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+
+    /// <summary>
+    /// Slides the column headers left or right with animation, then updates data rows.
+    /// direction: +1 = next cols, -1 = prev cols
+    /// </summary>
+    private void ShiftCardColumns(
+        Border card,
+        List<TemplateFieldDefinition> fields,
+        Color accent,
+        Border headersClip,
+        Button prevBtn, Button nextBtn,
+        int direction,
+        IReadOnlyList<MasterDataRowRecord> records,
+        int maxRows)
+    {
+        if (!_cardColOffset.TryGetValue(card, out var currentOffset)) return;
+
+        int newOffset = currentOffset + direction * 4;
+        newOffset = Math.Max(0, Math.Min(newOffset, fields.Count - 1));
+        if (newOffset == currentOffset) return;
+
+        _cardColOffset[card] = newOffset;
+
+        prevBtn.IsEnabled = newOffset > 0;
+        nextBtn.IsEnabled = newOffset + 4 < fields.Count;
+
+        // Build new unified table (headers + data)
+        var newGrid = WrapUnifiedTableScroll(BuildTableGrid(fields, newOffset, accent, records, maxRows));
+
+        double clipWidth = headersClip.ActualWidth > 0 ? headersClip.ActualWidth : 300;
+        double slideFrom = direction > 0 ? clipWidth : -clipWidth;
+
+        // Position new grid off-screen
+        newGrid.RenderTransform = new TranslateTransform { X = slideFrom };
+        var oldGrid = headersClip.Child as FrameworkElement;
+        headersClip.Child = null;
+
+        if (oldGrid != null)
+            oldGrid.RenderTransform ??= new TranslateTransform();
+
+        var container = new Grid();
+        if (oldGrid != null) container.Children.Add(oldGrid);
+        container.Children.Add(newGrid);
+        headersClip.Child = container;
+        var duration = TimeSpan.FromMilliseconds(300);
+        var easing   = new CubicEase { EasingMode = EasingMode.EaseInOut };
+
+        var sb = new Storyboard();
+
+        if (oldGrid?.RenderTransform is TranslateTransform oldTt)
+        {
+            var outAnim = new DoubleAnimation
+            {
+                To = -slideFrom, Duration = duration,
+                EasingFunction = easing, EnableDependentAnimation = true,
+            };
+            Storyboard.SetTarget(outAnim, oldTt);
+            Storyboard.SetTargetProperty(outAnim, "X");
+            sb.Children.Add(outAnim);
+        }
+
+        if (newGrid.RenderTransform is TranslateTransform newTt)
+        {
+            var inAnim = new DoubleAnimation
+            {
+                From = slideFrom, To = 0, Duration = duration,
+                EasingFunction = easing, EnableDependentAnimation = true,
+            };
+            Storyboard.SetTarget(inAnim, newTt);
+            Storyboard.SetTargetProperty(inAnim, "X");
+            sb.Children.Add(inAnim);
+        }
+
+        sb.Completed += (_, _) =>
+        {
+            // After animation: detach newGrid from container, then set as direct child
+            if (headersClip.Child is Grid cont && cont.Children.Contains(newGrid))
+                cont.Children.Remove(newGrid);
+            newGrid.RenderTransform = null;
+            headersClip.Child = newGrid;
+        };
+
+        sb.Begin();
     }
 
     private string GetIconForTemplate(int index)
@@ -362,152 +751,166 @@ public sealed partial class FavouritesSubPage : UserControl
         var canvasWidth = CarouselCanvas.ActualWidth;
         var canvasHeight = CarouselCanvas.ActualHeight;
 
-        // If canvas hasn't measured yet, try forcing it
+        // If canvas hasn't measured yet, schedule a retry
         if (canvasWidth <= 0)
         {
-            CarouselCanvas.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
-            canvasWidth = CarouselCanvas.DesiredSize.Width;
-            canvasHeight = CarouselCanvas.DesiredSize.Height;
-            if (canvasWidth <= 0)
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
-                // Schedule a retry
-                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-                {
-                    UpdateCarouselLayout(animate);
-                });
-                return;
-            }
+                UpdateCarouselLayout(animate);
+            });
+            return;
         }
 
-        if (canvasHeight <= 0) canvasHeight = 400; // Fallback height
+        if (canvasHeight <= 0) canvasHeight = 400;
+
+        // Update clip so side cards don't overflow
+        CarouselClip.Rect = new Windows.Foundation.Rect(0, 0, canvasWidth, canvasHeight);
 
         var activeIndex = _vm.ActiveIndex;
-        var centerX = canvasWidth / 2.0;
 
-        // Calculate spacing relative to canvas width for responsive layout (increased gaps)
-        var adjacentSpacing = Math.Min(canvasWidth * 0.32, 280);
-        var outerSpacing = Math.Min(canvasWidth * 0.44, 400);
-        var farOuterSpacing = Math.Min(canvasWidth * 0.52, 500);
+        // Peek width = how much of a side card is visible on each edge
+        var peekWidth = Math.Clamp(canvasWidth * PEEK_WIDTH_RATIO, PEEK_WIDTH_MIN, PEEK_WIDTH_MAX);
+
+        // All cards share the same width and height — same size, side by side
+        var cardWidth  = canvasWidth - 2.0 * peekWidth;
+        var cardHeight = canvasHeight;
+
+        // Gap between cards (small gap so borders are clearly separate)
+        const double cardGap = 12.0;
 
         for (int i = 0; i < _cardElements.Count; i++)
         {
             var card = _cardElements[i];
             var distance = i - activeIndex;
-            var isCenter = Math.Abs(distance) == 0;
+            var isCenter = distance == 0;
+            var isLeft   = distance == -1;
+            var isRight  = distance == 1;
+            var isVisible = Math.Abs(distance) <= 1;
 
-            double width, height, opacity, offsetX, zIndex;
-            double scaleX, scaleY;
+            double finalX, finalY, opacity, zIndex;
             byte borderAlpha;
             Color glowColor;
-
-            // Get the card's accent colors
             var (accentColor, _) = GetCardAccentColors(i + 1);
 
-            // Calculate properties based on distance from center
-            switch (Math.Abs(distance))
+            if (isCenter)
             {
-                case 0: // Center card — full size, bright glow border
-                    width = CENTER_CARD_WIDTH;
-                    height = CENTER_CARD_HEIGHT;
-                    opacity = 1.0;
-                    offsetX = 0;
-                    zIndex = 100;
-                    scaleX = 1.0;
-                    scaleY = 1.0;
-                    borderAlpha = 200;
-                    glowColor = accentColor;
-                    break;
-
-                case 1: // Adjacent cards — medium, subtle border
-                    width = ADJACENT_CARD_WIDTH;
-                    height = ADJACENT_CARD_HEIGHT;
-                    opacity = 0.75;
-                    offsetX = distance > 0 ? adjacentSpacing : -adjacentSpacing;
-                    zIndex = 50;
-                    scaleX = 0.95;
-                    scaleY = 0.95;
-                    borderAlpha = 60;
-                    glowColor = _borderDefault;
-                    break;
-
-                case 2: // Second outer cards
-                    width = OUTER_CARD_WIDTH;
-                    height = OUTER_CARD_HEIGHT;
-                    opacity = 0.3;
-                    offsetX = distance > 0 ? outerSpacing : -outerSpacing;
-                    zIndex = 20;
-                    scaleX = 0.9;
-                    scaleY = 0.9;
-                    borderAlpha = 40;
-                    glowColor = _borderDefault;
-                    break;
-
-                default: // Far outer cards — completely hidden (max 5 visible cards)
-                    width = FAR_OUTER_CARD_WIDTH;
-                    height = FAR_OUTER_CARD_HEIGHT;
-                    opacity = 0.0;
-                    offsetX = distance > 0 ? farOuterSpacing : -farOuterSpacing;
-                    zIndex = 5;
-                    scaleX = 0.85;
-                    scaleY = 0.85;
-                    borderAlpha = 0;
-                    glowColor = _borderDefault;
-                    break;
+                // Center card: sits in the middle, full opacity, accent border
+                finalX      = peekWidth;
+                finalY      = 0;
+                opacity     = 1.0;
+                zIndex      = 100;
+                borderAlpha = 200;
+                glowColor   = accentColor;
+            }
+            else if (isLeft)
+            {
+                // Left card: positioned so its right edge peeks out from the left
+                finalX      = peekWidth - cardWidth - cardGap;
+                finalY      = 0;
+                opacity     = 1.0;
+                zIndex      = 90;
+                borderAlpha = 160;
+                glowColor   = _borderDefault;
+            }
+            else if (isRight)
+            {
+                // Right card: positioned so its left edge peeks out from the right
+                finalX      = peekWidth + cardWidth + cardGap;
+                finalY      = 0;
+                opacity     = 1.0;
+                zIndex      = 90;
+                borderAlpha = 160;
+                glowColor   = _borderDefault;
+            }
+            else
+            {
+                // All other cards: hidden off-screen
+                finalX      = distance < 0 ? -(cardWidth + 40) : canvasWidth + 40;
+                finalY      = 0;
+                opacity     = 0.0;
+                zIndex      = 5;
+                borderAlpha = 0;
+                glowColor   = _borderDefault;
             }
 
-            var finalX = centerX + offsetX - (width / 2.0);
-            var finalY = (canvasHeight - height) / 2.0; // Center vertically
+            // All visible cards show full content — no hiding on side cards
+            ApplyCardContentVisibility(card, isCenter, isLeft, isRight);
 
-            // Show/hide buttons based on selection and fade out inactive text
-            if (card.Child is Grid grid)
+            card.IsHitTestVisible = isVisible;
+
+            // Border: center gets accent glow, sides get same-style border
+            card.BorderBrush = new SolidColorBrush(
+                Color.FromArgb(borderAlpha, glowColor.R, glowColor.G, glowColor.B));
+
+            // No scale or blur — all cards same size, flat layout
+            card.RenderTransform = null;
+
+            if (animate)
+                AnimateCard(card, finalX, finalY, cardWidth, cardHeight, opacity, zIndex);
+            else
+                ApplyCardTransform(card, finalX, finalY, cardWidth, cardHeight, opacity, zIndex);
+        }
+    }
+
+    /// <summary>
+    /// Shows full content on center card.
+    /// Side cards show everything EXCEPT the Edit/Unstar buttons (those only make sense on focused card).
+    /// </summary>
+    private static void ApplyCardContentVisibility(Border card, bool isCenter, bool isLeft, bool isRight)
+    {
+        if (card.Child is not Grid grid) return;
+
+        foreach (var child in grid.Children)
+        {
+            if (child is not FrameworkElement fe) continue;
+
+            switch (fe.Name)
             {
-                foreach (var child in grid.Children)
-                {
-                    if (child is FrameworkElement fe)
+                case "TopSection":
+                    fe.Opacity = 1.0;
+                    if (fe is Grid topGrid)
                     {
-                        if (fe.Name == "TopSection")
+                        foreach (var topChild in topGrid.Children)
                         {
-                            fe.Opacity = isCenter ? 1.0 : 0.15; // Fade out icon and title for side cards
-                        }
-                        else if (fe.Name == "BottomSection" && fe is StackPanel bottomSection)
-                        {
-                            foreach (var bChild in bottomSection.Children)
+                            if (topChild is FrameworkElement topElement && topElement.Name == "ButtonStack")
+                                topElement.Visibility = isCenter ? Visibility.Visible : Visibility.Collapsed;
+                            else if (topChild is StackPanel titleStack && titleStack.Name == "TitleStack")
                             {
-                                if (bChild is TextBlock txt) // Field count
+                                titleStack.HorizontalAlignment = isCenter
+                                    ? HorizontalAlignment.Center
+                                    : isLeft
+                                        ? HorizontalAlignment.Right
+                                        : HorizontalAlignment.Left;
+
+                                if (titleStack.Children.Count > 0 && titleStack.Children[0] is FontIcon icon)
+                                    icon.Visibility = isCenter ? Visibility.Visible : Visibility.Collapsed;
+
+                                if (titleStack.Children.Count > 1 && titleStack.Children[1] is TextBlock title)
                                 {
-                                    txt.Opacity = isCenter ? 1.0 : 0.15;
-                                }
-                                else if (bChild is StackPanel stack && stack.Name == "ButtonStack")
-                                {
-                                    stack.Visibility = isCenter ? Visibility.Visible : Visibility.Collapsed;
+                                    title.FontSize = isCenter ? 15 : 13;
+                                    title.MaxWidth = isCenter ? 220 : 86;
+                                    title.TextAlignment = isLeft ? TextAlignment.Right : TextAlignment.Left;
                                 }
                             }
                         }
                     }
-                }
-            }
-
-            card.IsHitTestVisible = opacity > 0;
-
-            // Apply border glow effect — center card gets neon accent glow, others get subtle border
-            card.BorderBrush = new SolidColorBrush(
-                Color.FromArgb(borderAlpha, glowColor.R, glowColor.G, glowColor.B));
-
-            // Apply scale transform for depth perspective
-            card.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
-            card.RenderTransform = new CompositeTransform
-            {
-                ScaleX = scaleX,
-                ScaleY = scaleY,
-            };
-
-            if (animate)
-            {
-                AnimateCard(card, finalX, finalY, width, height, opacity, zIndex);
-            }
-            else
-            {
-                ApplyCardTransform(card, finalX, finalY, width, height, opacity, zIndex);
+                    break;
+                case "FieldsSection":
+                    fe.Visibility = Visibility.Visible;
+                    fe.Opacity = 1.0;
+                    break;
+                case "BottomSection" when fe is Grid bottomGrid:
+                    foreach (var bChild in bottomGrid.Children)
+                    {
+                        if (bChild is StackPanel centerStack)
+                        {
+                            foreach (var cc in centerStack.Children)
+                            {
+                                if (cc is TextBlock txt) txt.Opacity = 1.0;
+                            }
+                        }
+                    }
+                    break;
             }
         }
     }
@@ -619,7 +1022,7 @@ public sealed partial class FavouritesSubPage : UserControl
 
     private void OnEditTemplateRequested(object? sender, string templateId)
     {
-        _templatesVm?.BeginEditSelectedTemplateCommand.Execute(null);
+        TemplateEditRequested?.Invoke(this, templateId);
         BackRequested?.Invoke(this, EventArgs.Empty);
     }
 
