@@ -14,7 +14,6 @@ public partial class WmsWorkbookViewModel
     public ObservableCollection<string> ReceivingHistoryRows { get; } = new();
     public ObservableCollection<WmsReceiptLineRowDto> ReceiptLineRows { get; } = new();
     public ObservableCollection<WmsReceiptLineRowDto> DiscrepancyRows { get; } = new();
-
     [RelayCommand]
     private async Task ExportCurrentWorksheetAsync()
     {
